@@ -1,17 +1,54 @@
-# video_editor
+# VideoEditor
 
-A new Flutter project.
+Editor de video sencillo, libre (GPLv3) y multiplataforma: pocas funciones, bien hechas.
+Recorte y unión precisos al frame, audio, textos, stickers, pixelado con seguimiento automático,
+velocidad, rotación, color, fundidos, subtítulos y exportación con presets.
 
-## Getting Started
+Hecho con Flutter; la vista previa usa [media_kit](https://pub.dev/packages/media_kit) (libmpv)
+y todo el procesamiento, FFmpeg. Plan y fases: [docs/PLAN.md](docs/PLAN.md).
 
-This project is a starting point for a Flutter application.
+## Plataformas
 
-A few resources to get you started if this is your first Flutter project:
+| Sistema | Estado | FFmpeg |
+|---|---|---|
+| Linux | Principal, probado (Arch) | El del sistema (`ffmpeg`, `ffprobe`) |
+| Android 7+ | Probado (Lenovo Tab, Android 11) | Incluido (`ffmpeg_kit_flutter_new`) |
+| Windows 10+ | Se compila en CI, sin probar a mano | `ffmpeg.exe`/`ffprobe.exe` junto al ejecutable |
+| macOS 12+ | Se compila en CI, sin probar a mano | Incluido (`ffmpeg_kit_flutter_new`) |
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## Desarrollo (Linux)
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Requiere el SDK de Flutter 3.47 y, en Arch:
+
+```bash
+sudo pacman -S --needed clang cmake ninja pkgconf gtk3 mpv ffmpeg
+```
+
+Ejecutar y probar:
+
+```bash
+flutter run -d linux
+flutter test
+```
+
+Android (con el teléfono o tablet conectado por USB):
+
+```bash
+flutter run -d android
+```
+
+## Compilar para todos los sistemas
+
+Desde Linux no se pueden compilar binarios de Windows ni de macOS. El workflow
+[.github/workflows/build.yml](.github/workflows/build.yml) los compila en las máquinas de GitHub
+al hacer push a `main`, al crear una etiqueta `v*` o a mano desde la pestaña *Actions*,
+y deja cada build como artefacto descargable:
+
+- `video_editor-linux-x64.tar.gz`
+- `video_editor-android` (APKs por arquitectura, firmados con la clave de depuración)
+- `video_editor-windows-x64.zip` (incluye FFmpeg GPL de [BtbN](https://github.com/BtbN/FFmpeg-Builds))
+- `video_editor-macos.zip` (sin firmar: la primera vez, clic derecho → Abrir)
+
+## Licencia
+
+GPLv3 (ver [LICENSE](LICENSE)). Las builds incluyen FFmpeg compilado con componentes GPL (x264, etc.).

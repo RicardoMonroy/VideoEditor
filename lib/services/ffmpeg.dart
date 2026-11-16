@@ -16,6 +16,16 @@ class FfmpegException implements Exception {
 /// Android/macOS use the bundled ffmpeg_kit build; Linux/Windows use the system binaries.
 bool get _useKit => Platform.isAndroid || Platform.isMacOS;
 
+/// Path to a bundled FFmpeg tool: on Windows the release ships ffmpeg.exe/ffprobe.exe next to the app;
+/// elsewhere (and in development) the one on PATH is used.
+String _tool(String name) {
+  if (Platform.isWindows) {
+    final local = File('${File(Platform.resolvedExecutable).parent.path}${Platform.pathSeparator}$name.exe');
+    if (local.existsSync()) return local.path;
+  }
+  return name;
+}
+
 final _timeRe = RegExp(r'time=(\d+):(\d+):(\d+\.\d+)');
 
 /// Runs FFmpeg with [args] (no leading `ffmpeg`). Overwrites outputs.
@@ -38,7 +48,7 @@ Future<void> runFfmpeg(List<String> args, {void Function(Duration)? onTime}) asy
     );
     return done.future;
   }
-  final p = await Process.start('ffmpeg', full);
+  final p = await Process.start(_tool('ffmpeg'), full);
   final log = StringBuffer();
   final stderrDone = p.stderr
       .transform(utf8.decoder)
@@ -66,7 +76,7 @@ Future<String> runFfprobe(List<String> args) async {
     if (!ReturnCode.isSuccess(await s.getReturnCode())) throw FfmpegException(await s.getAllLogsAsString() ?? '');
     return await s.getOutput() ?? '';
   }
-  final r = await Process.run('ffprobe', args);
+  final r = await Process.run(_tool('ffprobe'), args);
   if (r.exitCode != 0) throw FfmpegException(r.stderr as String);
   return r.stdout as String;
 }

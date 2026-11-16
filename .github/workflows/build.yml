@@ -1,0 +1,101 @@
+# Builds VideoEditor for Linux, Android, Windows and macOS on GitHub's machines
+# (desktop apps can't be cross-compiled from one OS). Each job uploads its build as an artifact.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  FLUTTER_VERSION: 3.47.8
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libmpv-dev mpv ffmpeg pulseaudio-utils
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+      - run: flutter build linux --release
+      - name: Package
+        run: tar -C build/linux/x64/release/bundle -czf video_editor-linux-x64.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video_editor-linux-x64
+          path: video_editor-linux-x64.tar.gz
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      # Signed with the debug key (see android/app/build.gradle.kts): installs fine, not for the Play Store.
+      - run: flutter build apk --release --split-per-abi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video_editor-android
+          path: build/app/outputs/flutter-apk/*-release.apk
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter build windows --release
+      # The app looks for ffmpeg.exe/ffprobe.exe next to video_editor.exe (lib/services/ffmpeg.dart).
+      # GPL build, matching the app's GPLv3 licence.
+      - name: Bundle FFmpeg
+        shell: pwsh
+        run: |
+          $zip = "ffmpeg.zip"
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-gpl-9.0.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath ffmpeg
+          $bin = Get-ChildItem -Recurse -Path ffmpeg -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item "$($bin.DirectoryName)\ffmpeg.exe", "$($bin.DirectoryName)\ffprobe.exe" build\windows\x64\runner\Release\
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath video_editor-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video_editor-windows-x64
+          path: video_editor-windows-x64.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      # Unsigned: macOS asks for confirmation on first launch (right-click > Open).
+      - run: flutter build macos --release
+      - name: Package
+        run: ditto -c -k --keepParent build/macos/Build/Products/Release/video_editor.app video_editor-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video_editor-macos
+          path: video_editor-macos.zip

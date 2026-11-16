@@ -5,10 +5,12 @@ import 'editor_controller.dart';
 
 /// Settings of the selected clip, sound or overlay. Empty when nothing is selected.
 class Properties extends StatefulWidget {
-  const Properties({super.key, required this.c, required this.onEditText, required this.onEditSubtitle});
+  const Properties(
+      {super.key, required this.c, required this.onEditText, required this.onEditSubtitle, required this.onAutoTrack});
   final EditorController c;
   final void Function(int index) onEditText;
   final void Function(int index) onEditSubtitle;
+  final void Function(int index) onAutoTrack;
 
   @override
   State<Properties> createState() => _PropertiesState();
@@ -144,6 +146,14 @@ class _PropertiesState extends State<Properties> {
           _choices<Duration>(const [Duration.zero, Duration(milliseconds: 300), Duration(milliseconds: 700)], o.fade,
               (v) => v == Duration.zero ? 'No' : '${v.inMilliseconds / 1000} s', (v) => c.change((p) => p.overlays[i].fade = v)),
         ]),
+      Tooltip(
+        message: 'Coloca el cuadro sobre el objeto y sigue su movimiento solo',
+        child: FilledButton.tonalIcon(
+          onPressed: () => widget.onAutoTrack(i),
+          icon: const Icon(Icons.track_changes),
+          label: const Text('Seguir automáticamente'),
+        ),
+      ),
       Row(mainAxisSize: MainAxisSize.min, children: [
         Switch(value: o.animated, onChanged: (v) => c.change((p) => p.overlays[i].animated = v)),
         const Text('Seguir movimiento'),

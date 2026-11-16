@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -9,7 +10,9 @@ import 'package:record/record.dart';
 
 import '../model/project.dart';
 import '../services/atomic_write.dart';
+import '../services/export.dart';
 import '../services/ffmpeg.dart';
+import '../services/tracker.dart';
 import 'text_paint.dart';
 
 /// Owns the project, the preview player and undo history.
@@ -444,6 +447,38 @@ class EditorController extends ChangeNotifier {
   void refitText(int i) {
     final o = project.overlays[i];
     if (o.kind == OverlayKind.text) o.setSize(o.w, fitTextHeight(o, project.aspect));
+  }
+
+  /// Follows what is under overlay [i]'s box at the playhead through the overlay's whole time range,
+  /// replacing its keyframes. Returns how many keyframes were made and the span tracked;
+  /// outside that span the object was lost and the box holds its last known place.
+  Future<({int keys, Duration from, Duration to})> autoTrack(int i) async {
+    final o = project.overlays[i];
+    final at = position < o.from ? o.from : (position >= o.to ? o.to - const Duration(milliseconds: 1) : position);
+    final range = AnalysisRange(o.from, o.to);
+    final a = await renderAnalysis(project, range);
+    if (a.frames.isEmpty) throw StateError('No frames rendered');
+    final start = ((at - o.from).inMicroseconds * range.fps / 1e6).round().clamp(0, a.frames.length - 1);
+    final p = o.posAt(at);
+    final bw = (o.w * a.w).round(), bh = (o.h * a.h).round();
+    final frames = a.frames, w = a.w, h = a.h;
+    final x0 = (p.x * w).round().clamp(0, w - bw), y0 = (p.y * h).round().clamp(0, h - bh);
+    // Off the UI thread: a few seconds of matching on a phone would freeze the app.
+    final path = await Isolate.run(() => trackBox(frames, w, h, start, x0, y0, bw, bh));
+
+    final idx = [for (var k = 0; k < path.length; k++) if (path[k] != null) k];
+    Duration tAt(int k) => o.from + Duration(microseconds: (k * 1e6 / range.fps).round());
+    final ts = [for (final k in idx) tAt(k).inMicroseconds / 1e6];
+    final xs = [for (final k in idx) path[k]!.$1 / w];
+    final ys = [for (final k in idx) path[k]!.$2 / h];
+    final kept = simplifyTrack(ts, xs, ys, 0.008); // ~2.5 px at analysis size: above match jitter
+    _edit(() {
+      o.keys
+        ..clear()
+        ..addAll([for (final j in kept) Keyframe(tAt(idx[j]), xs[j], ys[j])]);
+      o.animated = true;
+    });
+    return (keys: kept.length, from: tAt(idx.first), to: tAt(idx.last));
   }
 
   void removeKeyframeHere(int i) {

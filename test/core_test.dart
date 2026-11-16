@@ -8,6 +8,7 @@ import 'package:video_editor/model/project.dart';
 import 'package:video_editor/services/atomic_write.dart';
 import 'package:video_editor/services/export.dart';
 import 'package:video_editor/services/ffmpeg.dart';
+import 'package:video_editor/services/tracker.dart';
 import 'package:video_editor/services/waveform.dart';
 
 Duration s(num sec) => Duration(microseconds: (sec * 1e6).round());
@@ -329,6 +330,35 @@ void main() {
       final f = await probe(png);
       expect([f.width, f.height], [320, 240]);
       expect(red(await px(png, 0)), isTrue);
+    });
+
+    test('auto-tracking follows a moving object forward and backward', () async {
+      // 320x240, grid background; a 40x40 white box with a black core moves (20,40) -> (200,100) over 3 s.
+      final mv = '${dir.path}/moving.mp4';
+      // (drawbox can't use t in its position, so the box is overlaid)
+      await runFfmpeg(['-f', 'lavfi', '-i', 'color=gray:s=320x240:r=30:d=3,drawgrid=w=16:h=16:t=1:c=black@0.6',
+        '-f', 'lavfi', '-i', 'color=white:s=40x40:r=30:d=3,drawbox=x=10:y=10:w=20:h=20:c=black:t=fill',
+        '-filter_complex', "[0][1]overlay=x='20+t*60':y='40+t*20'", '-c:v', 'libx264', '-crf', '12', mv]);
+      final p = Project(clips: [clip(mv, 0, 3, 3)]);
+      const range = AnalysisRange(Duration.zero, Duration(seconds: 3));
+      final a = await renderAnalysis(p, range);
+      expect([a.w, a.h, a.frames.length], [320, 240, 45]);
+
+      (double, double) truth(int k) => (20 + 60 * k / 15, 40 + 20 * k / 15);
+      final fwd = trackBox(a.frames, a.w, a.h, 0, 20, 40, 40, 40);
+      final last = fwd.last!;
+      expect(last.$1, closeTo(truth(44).$1, 3));
+      expect(last.$2, closeTo(truth(44).$2, 3));
+
+      final (mx, my) = truth(22);
+      final both = trackBox(a.frames, a.w, a.h, 22, mx.round(), my.round(), 40, 40);
+      expect(both.first!.$1, closeTo(20, 3)); // tracked backward to the start
+      expect(both.every((p) => p != null), isTrue);
+
+      // Straight-line motion collapses to just its two ends.
+      final ts = [for (var k = 0; k < 45; k++) k / 15.0];
+      final kept = simplifyTrack(ts, [for (final p in fwd) p!.$1 / 320], [for (final p in fwd) p!.$2 / 240], 0.008);
+      expect(kept.length, lessThan(6));
     });
 
     test('fast stream-copies same-format clips', () async {

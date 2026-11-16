@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../model/project.dart';
 import 'ffmpeg.dart';
@@ -48,8 +49,9 @@ List<String> preciseArgs(
   String? subtitleList,
   Preset preset = Preset.original,
   Duration? frameAt,
+  AnalysisRange? analysis,
 }) {
-  final video = !preset.audioOnly, audio = frameAt == null;
+  final video = !preset.audioOnly, audio = frameAt == null && analysis == null;
   final (:w, :h) = outputSize(p, info.first);
   final fps = info.first.fps.toStringAsFixed(3);
   final args = <String>[];
@@ -200,7 +202,17 @@ List<String> preciseArgs(
     aLabel = 'a';
   }
 
+  if (analysis != null) {
+    final (:w, :h) = analysis.size(outputSize(p, info.first));
+    // trim + fps inside the graph, so frame k is exactly the picture at from + k/fps
+    // (output -ss/-r picked frames ~0.1 s late, which would make tracked boxes lag).
+    filters.add('[$cur]trim=start=${_sec(analysis.from)}:end=${_sec(analysis.to)},setpts=PTS-STARTPTS,'
+        'fps=${analysis.fps},scale=$w:$h,format=gray[g]');
+  }
   final head = [...args, '-filter_complex', filters.join(';')];
+  if (analysis != null) {
+    return [...head, '-map', '[g]', '-f', 'rawvideo', out];
+  }
   if (frameAt != null) {
     // Output seek: everything before [frameAt] is filtered but not encoded.
     // image2pipe writes into the already-open output; image2 re-opens the file per frame,
@@ -236,6 +248,16 @@ List<String> preciseArgs(
     ..._faststart(out),
     out,
   ];
+}
+
+/// A span of the sequence rendered small and grey, for motion analysis (tracking).
+class AnalysisRange {
+  const AnalysisRange(this.from, this.to, {this.width = 320, this.fps = 15});
+  final Duration from, to;
+  final int width, fps;
+
+  /// Frame size for an output frame of [out], keeping its aspect (even height).
+  ({int w, int h}) size(({int w, int h}) out) => (w: width, h: ((width * out.h / out.w) / 2).round() * 2);
 }
 
 /// Output frame size: the first clip after its user rotation, rounded up to even.
@@ -306,6 +328,26 @@ String atempo(double speed) {
 List<String> _faststart(String out) => out.startsWith('saf:') ? const [] : const ['-movflags', '+faststart'];
 
 String _sec(Duration d) => (d.inMicroseconds / 1e6).toStringAsFixed(6);
+
+/// Renders [range] of [p] as 8-bit grey frames for analysis, without overlays or subtitles
+/// (they would cover what is being tracked). Returns the frames and their size.
+Future<({List<Uint8List> frames, int w, int h})> renderAnalysis(Project p, AnalysisRange range) async {
+  final bare = Project.decode(p.encode())
+    ..overlays.clear()
+    ..subtitles.clear();
+  final info = [for (final c in bare.clips) await probe(c.path)];
+  final (:w, :h) = range.size(outputSize(bare, info.first));
+  final tmp = await Directory.systemTemp.createTemp('vtrack');
+  try {
+    final raw = '${tmp.path}/frames.gray';
+    await runFfmpeg(preciseArgs(bare, info, raw, analysis: range));
+    final bytes = await File(raw).readAsBytes();
+    final n = bytes.length ~/ (w * h);
+    return (frames: [for (var i = 0; i < n; i++) Uint8List.sublistView(bytes, i * w * h, (i + 1) * w * h)], w: w, h: h);
+  } finally {
+    await tmp.delete(recursive: true);
+  }
+}
 
 /// Renders the frame at sequence time [t] (with every effect) to an image file [out].
 Future<void> exportFrame(

@@ -199,7 +199,7 @@ class _EditorPageState extends State<EditorPage> {
     try {
       await job(progress);
       if (mounted) Navigator.pop(context);
-      _toast(ok);
+      if (ok.isNotEmpty) _toast(ok);
     } catch (e) {
       if (mounted) Navigator.pop(context);
       debugPrint('$e');
@@ -277,6 +277,22 @@ class _EditorPageState extends State<EditorPage> {
         await dir.delete(recursive: true);
       }
     }, 'Imagen guardada', 'No se pudo guardar la imagen.');
+  }
+
+  Future<void> _autoTrack(int i) async {
+    final o = c.project.overlays[i];
+    ({int keys, Duration from, Duration to})? r;
+    await _runWithProgress('Siguiendo el objeto…', (_) async => r = await c.autoTrack(i), '', 'No se pudo seguir el objeto.');
+    final res = r;
+    if (res == null) return;
+    String s(Duration d) => '${(d.inMilliseconds / 1000).toStringAsFixed(1)} s';
+    final lost = [
+      if (res.from > o.from + const Duration(milliseconds: 100)) 'antes de ${s(res.from)}',
+      if (res.to < o.to - const Duration(milliseconds: 150)) 'después de ${s(res.to)}',
+    ];
+    _toast(lost.isEmpty
+        ? 'Seguimiento listo (${res.keys} keyframes)'
+        : 'Se perdió el objeto ${lost.join(' y ')}; ajusta ahí el cuadro a mano.');
   }
 
   Future<void> _addSubtitle() async {
@@ -420,7 +436,7 @@ class _EditorPageState extends State<EditorPage> {
             IconButton(tooltip: 'Acercar', icon: const Icon(Icons.zoom_in), onPressed: () => _timeline.currentState?.zoom(1.5)),
           ],
         ),
-        Properties(c: c, onEditText: _editText, onEditSubtitle: _editSubtitle),
+        Properties(c: c, onEditText: _editText, onEditSubtitle: _editSubtitle, onAutoTrack: _autoTrack),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),

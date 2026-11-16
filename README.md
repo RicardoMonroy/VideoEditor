@@ -1,4 +1,9 @@
-# VideoEditor
+<p align="center"><img src="assets/icon/colibri.png" width="128" alt="Colibrí"></p>
+
+# Colibrí
+
+El colibrí es el único pájaro que puede quedarse inmóvil en el aire y moverse con precisión
+hacia adelante o hacia atrás: justo lo que hace falta para detenerse en el frame exacto y cortar.
 
 Editor de video sencillo, libre (GPLv3) y multiplataforma: pocas funciones, bien hechas.
 Recorte y unión precisos al frame, audio, textos, stickers, pixelado con seguimiento automático,
@@ -44,10 +49,10 @@ Desde Linux no se pueden compilar binarios de Windows ni de macOS. El workflow
 al hacer push a `main`, al crear una etiqueta `v*` o a mano desde la pestaña *Actions*,
 y deja cada build como artefacto descargable:
 
-- `video_editor-linux-x64.tar.gz`
-- `video_editor-android` (APKs por arquitectura, firmados con la clave de depuración)
-- `video_editor-windows-x64.zip` (incluye FFmpeg GPL de [BtbN](https://github.com/BtbN/FFmpeg-Builds))
-- `video_editor-macos.zip` (sin firmar: la primera vez, clic derecho → Abrir)
+- `colibri-linux-x64.tar.gz`
+- `colibri-android` (APKs por arquitectura, firmados con la clave de depuración)
+- `colibri-windows-x64.zip` (incluye FFmpeg GPL de [BtbN](https://github.com/BtbN/FFmpeg-Builds))
+- `colibri-macos.zip` (sin firmar: la primera vez, clic derecho → Abrir)
 
 ## Licencia
 

@@ -1,4 +1,4 @@
-# VideoEditor — Plan
+# Colibrí — Plan
 
 Editor de video simple, libre (GPLv3) y multiplataforma. Pocas funciones, bien hechas.
 Prioridad: Linux (Arch) y Android. Windows y Mac al final. Sin iOS.

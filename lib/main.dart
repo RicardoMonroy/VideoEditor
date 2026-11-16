@@ -28,7 +28,7 @@ class App extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'VideoEditor',
+        title: 'Colibrí',
         theme: ThemeData(colorSchemeSeed: Colors.indigo, brightness: Brightness.dark),
         home: const EditorPage(),
       );
@@ -369,7 +369,7 @@ class _EditorPageState extends State<EditorPage> {
           autofocus: true,
           child: Scaffold(
             appBar: AppBar(
-              title: const Text('VideoEditor'),
+              title: const Text('Colibrí'),
               actions: [
                 ListenableBuilder(
                   listenable: c,

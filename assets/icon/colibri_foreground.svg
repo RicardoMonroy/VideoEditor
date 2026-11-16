@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0F8A8F"/>
+      <stop offset="1" stop-color="#2E1F7A"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5BF0A0"/>
+      <stop offset="1" stop-color="#14A0E8"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="1" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#2BD3C3"/>
+      <stop offset="1" stop-color="#B8FFE6"/>
+    </linearGradient>
+  </defs>
+<g transform="translate(512 512) scale(0.78) translate(-533 -465)">
+<!-- Playhead: the frame the bird hovers at -->
+  <g fill="#FFFFFF">
+    <rect x="806" y="250" width="22" height="560" rx="11"/>
+    <path d="M777 214 H857 L817 268 Z"/>
+  </g>
+
+  <!-- Back wing -->
+  <path d="M470 470 C 430 330 360 240 280 200 C 320 300 370 400 440 500 Z" fill="#7FE8D0" opacity="0.55"/>
+  <!-- Tail -->
+  <path d="M330 610 L 210 770 L 285 735 L 300 805 L 375 650 Z" fill="#14A0E8"/>
+  <!-- Body -->
+  <ellipse cx="440" cy="540" rx="165" ry="88" transform="rotate(-38 440 540)" fill="url(#body)"/>
+  <!-- Head -->
+  <circle cx="575" cy="410" r="74" fill="url(#body)"/>
+  <!-- Throat (gorget) -->
+  <ellipse cx="575" cy="468" rx="48" ry="26" transform="rotate(-25 575 468)" fill="#FF3D7F"/>
+  <!-- Beak, its tip on the playhead -->
+  <path d="M632 392 L 806 398 L 632 424 Z" fill="#1B1240"/>
+  <!-- Eye -->
+  <circle cx="596" cy="396" r="13" fill="#1B1240"/>
+  <circle cx="600" cy="391" r="4" fill="#FFFFFF"/>
+  <!-- Front wing -->
+  <path d="M500 470 C 470 300 380 170 250 120 C 300 250 360 390 455 520 Z" fill="url(#wing)"/>
+</g>
+</svg>

@@ -1,4 +1,4 @@
-# Builds VideoEditor for Linux, Android, Windows and macOS on GitHub's machines
+# Builds Colibrí for Linux, Android, Windows and macOS on GitHub's machines
 # (desktop apps can't be cross-compiled from one OS). Each job uploads its build as an artifact.
 name: build
 
@@ -30,11 +30,11 @@ jobs:
       - run: flutter test
       - run: flutter build linux --release
       - name: Package
-        run: tar -C build/linux/x64/release/bundle -czf video_editor-linux-x64.tar.gz .
+        run: tar -C build/linux/x64/release/bundle -czf colibri-linux-x64.tar.gz .
       - uses: actions/upload-artifact@v4
         with:
-          name: video_editor-linux-x64
-          path: video_editor-linux-x64.tar.gz
+          name: colibri-linux-x64
+          path: colibri-linux-x64.tar.gz
 
   android:
     runs-on: ubuntu-24.04
@@ -53,7 +53,7 @@ jobs:
       - run: flutter build apk --release --split-per-abi
       - uses: actions/upload-artifact@v4
         with:
-          name: video_editor-android
+          name: colibri-android
           path: build/app/outputs/flutter-apk/*-release.apk
 
   windows:
@@ -66,7 +66,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter build windows --release
-      # The app looks for ffmpeg.exe/ffprobe.exe next to video_editor.exe (lib/services/ffmpeg.dart).
+      # The app looks for ffmpeg.exe/ffprobe.exe next to colibri.exe (lib/services/ffmpeg.dart).
       # GPL build, matching the app's GPLv3 licence.
       - name: Bundle FFmpeg
         shell: pwsh
@@ -76,11 +76,11 @@ jobs:
           Expand-Archive $zip -DestinationPath ffmpeg
           $bin = Get-ChildItem -Recurse -Path ffmpeg -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item "$($bin.DirectoryName)\ffmpeg.exe", "$($bin.DirectoryName)\ffprobe.exe" build\windows\x64\runner\Release\
-          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath video_editor-windows-x64.zip
+          Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath colibri-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: video_editor-windows-x64
-          path: video_editor-windows-x64.zip
+          name: colibri-windows-x64
+          path: colibri-windows-x64.zip
 
   macos:
     runs-on: macos-latest
@@ -94,8 +94,8 @@ jobs:
       # Unsigned: macOS asks for confirmation on first launch (right-click > Open).
       - run: flutter build macos --release
       - name: Package
-        run: ditto -c -k --keepParent build/macos/Build/Products/Release/video_editor.app video_editor-macos.zip
+        run: ditto -c -k --keepParent build/macos/Build/Products/Release/Colibri.app colibri-macos.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: video_editor-macos
-          path: video_editor-macos.zip
+          name: colibri-macos
+          path: colibri-macos.zip

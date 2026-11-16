@@ -3,13 +3,13 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:video_editor/editor/text_paint.dart';
-import 'package:video_editor/model/project.dart';
-import 'package:video_editor/services/atomic_write.dart';
-import 'package:video_editor/services/export.dart';
-import 'package:video_editor/services/ffmpeg.dart';
-import 'package:video_editor/services/tracker.dart';
-import 'package:video_editor/services/waveform.dart';
+import 'package:colibri/editor/text_paint.dart';
+import 'package:colibri/model/project.dart';
+import 'package:colibri/services/atomic_write.dart';
+import 'package:colibri/services/export.dart';
+import 'package:colibri/services/ffmpeg.dart';
+import 'package:colibri/services/tracker.dart';
+import 'package:colibri/services/waveform.dart';
 
 Duration s(num sec) => Duration(microseconds: (sec * 1e6).round());
 

@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.rmonroy.video_editor"
+    namespace = "dev.rmonroy.colibri"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -16,7 +16,7 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "dev.rmonroy.video_editor"
+        applicationId = "dev.rmonroy.colibri"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 24 // ffmpeg_kit_flutter_new requires 24

@@ -1,14 +1,17 @@
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/material.dart' as ui show Clip;
 
 import '../model/project.dart';
 import '../services/thumbs.dart';
+import '../services/waveform.dart';
 import 'editor_controller.dart';
 
 /// Scrolling filmstrip with a fixed center playhead: drag the strip to scrub.
 /// Tap a clip to select it; drag its edge handles to trim.
+/// Extra sounds sit in lanes below; a selected sound can also be dragged to move it.
 class Timeline extends StatefulWidget {
   const Timeline({super.key, required this.c});
   final EditorController c;
@@ -19,6 +22,11 @@ class Timeline extends StatefulWidget {
 
 class TimelineState extends State<Timeline> {
   static const height = 72.0;
+  static const laneH = 40.0;
+  static const gap = 6.0;
+
+  /// Total height for a project with [lanes] sound lanes.
+  static double heightFor(int lanes) => height + 16 + lanes * (laneH + gap);
   static const handleW = 18.0;
   static const thumbW = 56.0;
   // shortcut: thumbnails per clip are capped, so very long clips get stretched frames; upgrade to lazy tiles if it bothers.
@@ -71,30 +79,194 @@ class TimelineState extends State<Timeline> {
       builder: (context, _) => LayoutBuilder(
         builder: (context, box) {
           final half = box.maxWidth / 2;
-          return Stack(
-            alignment: Alignment.center,
-            children: [
-              NotificationListener<ScrollNotification>(
-                onNotification: _onScroll,
-                child: SingleChildScrollView(
-                  controller: _scroll,
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      SizedBox(width: half),
-                      for (var i = 0; i < c.project.clips.length; i++) _clip(i, scheme),
-                      SizedBox(width: half),
-                    ],
+          final lanes = c.project.audioLanes();
+          final laneCount = lanes.isEmpty ? 0 : lanes.reduce((a, b) => a > b ? a : b) + 1;
+          final oLanes = c.project.overlayLanes();
+          final oLaneCount = oLanes.isEmpty ? 0 : oLanes.reduce((a, b) => a > b ? a : b) + 1;
+          final contentW = c.project.extent.inMicroseconds / 1e6 * pps + 2 * half;
+          double x(Duration t) => half + t.inMicroseconds / 1e6 * pps;
+          double wd(Duration d) => d.inMicroseconds / 1e6 * pps;
+          return SizedBox(
+            height: heightFor(laneCount + oLaneCount),
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                NotificationListener<ScrollNotification>(
+                  onNotification: _onScroll,
+                  child: SingleChildScrollView(
+                    controller: _scroll,
+                    scrollDirection: Axis.horizontal,
+                    child: SizedBox(
+                      width: contentW,
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (oLaneCount > 0)
+                            SizedBox(
+                              width: contentW,
+                              height: oLaneCount * (laneH + gap),
+                              child: Stack(children: [
+                                for (var i = 0; i < c.project.overlays.length; i++)
+                                  Positioned(
+                                    left: x(c.project.overlays[i].from),
+                                    top: (oLaneCount - 1 - oLanes[i]) * (laneH + gap), // lane 0 nearest the video
+                                    width: wd(c.project.overlays[i].length),
+                                    height: laneH,
+                                    child: _overlay(i, scheme),
+                                  ),
+                              ]),
+                            ),
+                          Row(children: [
+                            SizedBox(width: half),
+                            for (var i = 0; i < c.project.clips.length; i++) _clip(i, scheme),
+                          ]),
+                          if (laneCount > 0)
+                            SizedBox(
+                              width: contentW,
+                              height: laneCount * (laneH + gap),
+                              child: Stack(children: [
+                                for (var i = 0; i < c.project.audio.length; i++)
+                                  Positioned(
+                                    left: x(c.project.audio[i].at),
+                                    top: gap + lanes[i] * (laneH + gap),
+                                    width: wd(c.project.audio[i].length),
+                                    height: laneH,
+                                    child: _sound(i, scheme),
+                                  ),
+                              ]),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
-              ),
-              IgnorePointer(child: Container(width: 2, height: height + 16, color: scheme.error)),
-            ],
+                IgnorePointer(child: Container(width: 2, color: scheme.error)),
+              ],
+            ),
           );
         },
       ),
     );
   }
+
+  Duration _toDur(double dx) => Duration(microseconds: (dx / pps * 1e6).round());
+
+  /// A freely placed timeline item: tap selects; when selected, drag moves it and edge handles trim it.
+  Widget _bar({
+    required bool sel,
+    required VoidCallback onTap,
+    required void Function(Duration) onMove,
+    required void Function(Duration) onStart,
+    required void Function(Duration) onEnd,
+    required Color color,
+    required Widget child,
+    required ColorScheme scheme,
+  }) =>
+      GestureDetector(
+        onTap: onTap,
+        // Only a selected item grabs horizontal drags; otherwise the drag scrolls the timeline.
+        onHorizontalDragStart: sel ? (_) => _beginDrag() : null,
+        onHorizontalDragUpdate: sel ? (d) => onMove(_toDur(d.delta.dx)) : null,
+        onHorizontalDragEnd: sel ? (_) => _endDrag() : null,
+        child: Container(
+          decoration: BoxDecoration(
+            color: color,
+            border: Border.all(color: sel ? scheme.primary : scheme.outlineVariant, width: sel ? 3 : 1),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          clipBehavior: ui.Clip.antiAlias,
+          child: Stack(fit: StackFit.expand, children: [
+            child,
+            if (sel) ...[
+              Positioned(left: 0, top: 0, bottom: 0, child: _edge(start: true, scheme: scheme, onDrag: (dx) => onStart(_toDur(dx)))),
+              Positioned(right: 0, top: 0, bottom: 0, child: _edge(start: false, scheme: scheme, onDrag: (dx) => onEnd(_toDur(dx)))),
+            ],
+          ]),
+        ),
+      );
+
+  Widget _sound(int i, ColorScheme scheme) {
+    final c = widget.c;
+    final a = c.project.audio[i];
+    final sel = c.selectedAudio == i;
+    return _bar(
+      sel: sel,
+      scheme: scheme,
+      color: scheme.tertiaryContainer,
+      onTap: () => c.selectAudio(sel ? null : i),
+      onMove: (d) => c.dragAudioMove(i, d),
+      onStart: (d) => c.dragAudioStart(i, d),
+      onEnd: (d) => c.dragAudioEnd(i, d),
+      child: FutureBuilder<Float32List>(
+        future: Waveform.of(a.path),
+        builder: (context, s) => CustomPaint(painter: _WavePainter(s.data, a, scheme.onTertiaryContainer)),
+      ),
+    );
+  }
+
+  Widget _overlay(int i, ColorScheme scheme) {
+    final c = widget.c;
+    final o = c.project.overlays[i];
+    final sel = c.selectedOverlay == i;
+    final (icon, label) = switch (o.kind) {
+      OverlayKind.text => (Icons.title, o.text.replaceAll('\n', ' ')),
+      OverlayKind.image => (Icons.image, 'Imagen'),
+      OverlayKind.pixelate => (Icons.blur_on, 'Pixelado'),
+    };
+    return _bar(
+      sel: sel,
+      scheme: scheme,
+      color: scheme.secondaryContainer,
+      onTap: () => c.selectOverlay(sel ? null : i),
+      onMove: (d) => c.dragOverlayMove(i, d),
+      onStart: (d) => c.dragOverlayFrom(i, d),
+      onEnd: (d) => c.dragOverlayTo(i, d),
+      child: Stack(children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: handleW + 2),
+          child: Row(children: [
+            Icon(icon, size: 16, color: scheme.onSecondaryContainer),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: scheme.onSecondaryContainer)),
+            ),
+          ]),
+        ),
+        // Keyframe markers.
+        if (o.keys.length > 1)
+          for (final k in o.keys)
+            Positioned(
+              left: (k.t - o.from).inMicroseconds / 1e6 * pps - 5,
+              bottom: 1,
+              child: Transform.rotate(angle: 0.785, child: Container(width: 8, height: 8, color: scheme.primary)),
+            ),
+      ]),
+    );
+  }
+
+  void _beginDrag() {
+    _userScrolling = true; // freeze auto-follow while the strip reshapes under the finger
+    widget.c.beginTrim();
+  }
+
+  void _endDrag() {
+    _userScrolling = false;
+    widget.c.endTrim();
+  }
+
+  Widget _edge({required bool start, required ColorScheme scheme, required void Function(double dx) onDrag}) =>
+      GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onHorizontalDragStart: (_) => _beginDrag(),
+        onHorizontalDragUpdate: (d) => onDrag(d.delta.dx),
+        onHorizontalDragEnd: (_) => _endDrag(),
+        child: Container(
+          width: handleW,
+          color: scheme.primary,
+          child: Icon(start ? Icons.chevron_left : Icons.chevron_right, size: 18, color: scheme.onPrimary),
+        ),
+      );
 
   Widget _clip(int i, ColorScheme scheme) {
     final c = widget.c;
@@ -116,6 +288,12 @@ class TimelineState extends State<Timeline> {
           fit: StackFit.expand,
           children: [
             _Strip(clip: clip, width: width, pps: pps),
+            if (clip.muted || clip.volume != 1 || clip.audioOffset != Duration.zero)
+              Positioned(
+                left: 4,
+                bottom: 4,
+                child: Icon(clip.muted ? Icons.volume_off : Icons.tune, size: 16, color: Colors.white, shadows: const [Shadow(blurRadius: 3)]),
+              ),
             if (sel) ...[
               Positioned(left: 0, top: 0, bottom: 0, child: _handle(i, start: true, scheme: scheme)),
               Positioned(right: 0, top: 0, bottom: 0, child: _handle(i, start: false, scheme: scheme)),
@@ -126,29 +304,14 @@ class TimelineState extends State<Timeline> {
     );
   }
 
-  Widget _handle(int i, {required bool start, required ColorScheme scheme}) {
-    final c = widget.c;
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragStart: (_) {
-        _userScrolling = true; // freeze auto-follow while the strip reshapes under the finger
-        c.beginTrim();
-      },
-      onHorizontalDragUpdate: (d) {
-        final delta = Duration(microseconds: (d.delta.dx / pps * 1e6).round());
-        start ? c.dragStart(i, delta) : c.dragEnd(i, delta);
-      },
-      onHorizontalDragEnd: (_) {
-        _userScrolling = false;
-        c.endTrim();
-      },
-      child: Container(
-        width: handleW,
-        color: scheme.primary,
-        child: Icon(start ? Icons.chevron_left : Icons.chevron_right, size: 18, color: scheme.onPrimary),
-      ),
-    );
-  }
+  Widget _handle(int i, {required bool start, required ColorScheme scheme}) => _edge(
+        start: start,
+        scheme: scheme,
+        onDrag: (dx) {
+          final delta = Duration(microseconds: (dx / pps * 1e6).round());
+          start ? widget.c.dragStart(i, delta) : widget.c.dragEnd(i, delta);
+        },
+      );
 }
 
 class _Strip extends StatelessWidget {
@@ -181,4 +344,42 @@ class _Strip extends StatelessWidget {
       ],
     );
   }
+}
+
+class _WavePainter extends CustomPainter {
+  // Copies the clip's values: the clip is mutated in place, so comparing it in shouldRepaint would never differ.
+  _WavePainter(this.peaks, AudioClip a, this.color)
+      : start = a.start,
+        length = a.length,
+        volume = a.volume;
+  final Float32List? peaks;
+  final Duration start, length;
+  final double volume;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p = peaks;
+    if (p == null || p.isEmpty) return;
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1;
+    final mid = size.height / 2;
+    final from = start.inMicroseconds / 1e6 * peaksPerSecond;
+    final per = length.inMicroseconds / 1e6 * peaksPerSecond / size.width;
+    for (var x = 0.0; x < size.width; x++) {
+      // Max over the peaks this pixel covers, so zoomed-out waves keep their loud parts.
+      final i0 = (from + x * per).floor(), i1 = (from + (x + 1) * per).ceil().clamp(i0 + 1, p.length);
+      var v = 0.0;
+      for (var i = i0; i < i1 && i < p.length; i++) {
+        if (p[i] > v) v = p[i];
+      }
+      final h = (v * volume).clamp(0, 1) * mid;
+      canvas.drawLine(Offset(x, mid - h), Offset(x, mid + h), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WavePainter old) =>
+      old.peaks != peaks || old.start != start || old.length != length || old.volume != volume;
 }

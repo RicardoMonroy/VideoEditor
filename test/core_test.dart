@@ -1,9 +1,14 @@
 import 'dart:io';
 
+import 'dart:ui' as ui;
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:video_editor/editor/text_paint.dart';
 import 'package:video_editor/model/project.dart';
+import 'package:video_editor/services/atomic_write.dart';
 import 'package:video_editor/services/export.dart';
 import 'package:video_editor/services/ffmpeg.dart';
+import 'package:video_editor/services/waveform.dart';
 
 Duration s(num sec) => Duration(microseconds: (sec * 1e6).round());
 
@@ -44,11 +49,86 @@ void main() {
     expect(p.clips.length, 2);
   });
 
+  test('audio clips: trim keeps sync, lanes avoid overlap, fades, old projects load', () {
+    final p = Project(audio: [
+      AudioClip(path: '/m', start: s(0), end: s(4), sourceDuration: s(10), at: s(2)),
+      AudioClip(path: '/v', start: s(0), end: s(1), sourceDuration: s(1), at: s(3)),
+      AudioClip(path: '/f', start: s(0), end: s(1), sourceDuration: s(1), at: s(6)),
+    ]);
+    expect(p.audioLanes(), [0, 1, 0]);
+    expect(p.extent, s(7));
+
+    p.setAudioStart(0, s(1)); // trim 1 s off the front: content stays put
+    expect([p.audio[0].at, p.audio[0].start], [s(3), s(1)]);
+    p.setAudioStart(0, s(-5)); // clamps to source start
+    expect([p.audio[0].at, p.audio[0].start], [s(2), s(0)]);
+    p.audio[0]
+      ..at = s(0.5)
+      ..start = s(1);
+    p.setAudioStart(0, s(0)); // would need sequence time -0.5: stops at 0
+    expect([p.audio[0].at, p.audio[0].start], [s(0), s(0.5)]);
+
+    final a = p.audio[2]
+      ..fadeIn = s(0.5)
+      ..fadeOut = s(0.5)
+      ..volume = 0.8;
+    expect(a.gainAt(s(6)), 0);
+    expect(a.gainAt(s(6.25)), closeTo(0.4, 1e-9));
+    expect(a.gainAt(s(6.5)), closeTo(0.8, 1e-9));
+    expect(a.gainAt(s(7)), 0);
+
+    final v1 = Project.decode('{"version":1,"clips":[{"path":"/a","startUs":0,"endUs":1000000,"sourceUs":1000000}]}');
+    expect([v1.clips.single.volume, v1.audio.length, v1.needsReencode], [1.0, 0, false]);
+    expect(Project.decode(p.encode()).audio[2].fadeOut, s(0.5));
+  });
+
+  test('overlay keyframes: interpolate, static move, animated upsert, clamp, shift', () {
+    final o = OverlayItem(kind: OverlayKind.pixelate, from: s(1), to: s(5), w: 0.2, h: 0.2, keys: [Keyframe(s(1), 0.1, 0.1)]);
+    o.setPos(s(3), 0.3, 0.2); // static: whole thing moves
+    expect([o.keys.length, o.posAt(s(0)).x], [1, closeTo(0.3, 1e-9)]);
+    o.animated = true;
+    o.setPos(s(3), 0.7, 0.5);
+    expect(o.keys.length, 2);
+    expect(o.posAt(s(2)).x, closeTo(0.5, 1e-9)); // halfway 0.3 -> 0.7
+    expect(o.posAt(s(9)).y, closeTo(0.5, 1e-9));
+    o.setPos(s(3), 0.95, 0.5); // same time: updates, and clamps to 1 - w
+    expect([o.keys.length, o.keys[1].x], [2, closeTo(0.8, 1e-9)]);
+    o.setSize(0.5, 0.9);
+    expect(o.w, closeTo(0.5, 1e-9)); // keyframes at x 0.3 and 0.8: widest that fits from 0.3
+    expect(o.h, closeTo(0.8, 1e-9));
+    expect(o.keys[1].x, closeTo(0.5, 1e-9)); // pushed back inside the frame
+    o.shift(s(-5));
+    expect([o.from, o.keys.first.t], [Duration.zero, Duration.zero]);
+    expect(Project.decode(Project(overlays: [o]).encode()).overlays.single.keys.length, 2);
+  });
+
+  test('posExpr builds piecewise-linear expression', () {
+    final o = OverlayItem(kind: OverlayKind.pixelate, from: s(0), to: s(4), w: 0.1, h: 0.1,
+        keys: [Keyframe(s(1), 0.0, 0), Keyframe(s(3), 0.5, 0)]);
+    expect(posExpr(o, (k) => k.x * 100),
+        'if(lt(t,1.000000),0.00,if(lt(t,3.000000),0.00+(50.00-0.00)*(t-1.000000)/2.000000,50.00))');
+    o.keys.removeLast();
+    expect(posExpr(o, (k) => k.x * 100), '0.00');
+  });
+
+  testWidgets('text box renders to a PNG of the box size and refits taller for more lines', (tester) async {
+    final o = OverlayItem(kind: OverlayKind.text, from: s(0), to: s(1), w: 0.5, h: 0.2, keys: [Keyframe(s(0), 0, 0)], text: 'Hola');
+    final png = (await tester.runAsync(() => renderTextPng(o, 640, 360)))!;
+    final img = (await tester.runAsync(() async => (await (await ui.instantiateImageCodec(png)).getNextFrame()).image))!;
+    expect([img.width, img.height], [320, 72]);
+    final one = fitTextHeight(o, 16 / 9);
+    o.text = 'Hola\nmundo';
+    expect(fitTextHeight(o, 16 / 9), greaterThan(one * 1.5));
+  });
+
   test('parseProbe swaps size for rotated phone video', () {
     final i = parseProbe('{"streams":[{"codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"30000/1001",'
         '"side_data_list":[{"rotation":-90}]},{"codec_type":"audio"}],"format":{"duration":"12.5"}}');
     expect([i.width, i.height, i.hasAudio, i.duration], [1080, 1920, true, s(12.5)]);
     expect(i.fps, closeTo(29.97, 0.01));
+    final mp3 = parseProbe('{"streams":[{"codec_type":"audio"},{"codec_type":"video","width":500,"height":500,'
+        '"avg_frame_rate":"0/0","disposition":{"attached_pic":1}}],"format":{"duration":"3"}}');
+    expect([mp3.hasVideo, mp3.hasAudio], [false, true]);
   });
 
   group('export (system ffmpeg)', () {
@@ -76,6 +156,68 @@ void main() {
       expect(progress, isNotEmpty);
     });
 
+    test('precise mixes muted, offset and extra audio', () async {
+      final p = Project(
+        clips: [clip(a, 0, 2, 4)..muted = true, clip(a, 2, 4, 4)..audioOffset = s(-0.3)..volume = 1.5, clip(b, 0, 1, 3)],
+        audio: [AudioClip(path: a, start: s(0), end: s(3), sourceDuration: s(4), at: s(1), fadeIn: s(0.2), fadeOut: s(0.5))],
+      );
+      final out = '${dir.path}/mix.mp4';
+      await exportProject(p, out, ExportMode.precise);
+      final info = await probe(out);
+      expect(info.duration.inMilliseconds, closeTo(5000, 80));
+      // First second is muted and has no extra audio yet: must be silent.
+      final r = await Process.run('ffmpeg', ['-v', 'info', '-t', '0.9', '-i', out, '-af', 'volumedetect', '-f', 'null', '-']);
+      expect(RegExp(r'max_volume: -(9[0-9]|inf)').hasMatch(r.stderr as String), isTrue, reason: r.stderr as String);
+      expect(() => exportProject(p, out, ExportMode.fast), throwsArgumentError);
+    });
+
+    test('waveform has 100 peaks/s and sees the tone', () async {
+      final w = await Waveform.of(a); // 4 s sine
+      expect(w.length, closeTo(400, 5));
+      expect(w[200], greaterThan(0.05));
+    });
+
+    test('precise draws image and moving pixelate only inside their time range', () async {
+      final png = '${dir.path}/box.png';
+      await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=red@1:s=64x32,format=rgba', '-frames:v', '1', png]);
+      // Noise source: full of fine detail, so pixelation is easy to measure.
+      final noisy = '${dir.path}/noise.mp4';
+      await runFfmpeg(['-f', 'lavfi', '-i', 'color=gray:s=320x240:d=3,noise=alls=100:allf=t', '-f', 'lavfi', '-i', 'anullsrc',
+        '-t', '3', '-c:v', 'libx264', '-crf', '10', '-c:a', 'aac', noisy]);
+      final p = Project(clips: [clip(noisy, 0, 3, 3)], overlays: [
+        OverlayItem(kind: OverlayKind.text, from: s(1), to: s(2), w: 0.25, h: 0.25, keys: [Keyframe(s(0), 0, 0)]),
+        OverlayItem(kind: OverlayKind.pixelate, from: s(0), to: s(3), w: 0.5, h: 0.5, block: 0.1, animated: true,
+            keys: [Keyframe(s(0), 0, 0), Keyframe(s(3), 0.5, 0.5)]),
+      ]);
+      final out = '${dir.path}/ov.mp4';
+      await exportProject(p, out, ExportMode.precise, textPngs: {0: png});
+
+      Future<List<int>> px(double t, int x, int y) async {
+        final r = await Process.run('ffmpeg', ['-v', 'error', '-ss', '$t', '-i', out, '-frames:v', '1',
+          '-vf', 'format=rgb24,crop=1:1:$x:$y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], stdoutEncoding: null);
+        expect(r.exitCode, 0, reason: r.stderr as String);
+        return (r.stdout as List<int>).toList();
+      }
+      // Text box (red) visible at 1.5 s in the top-left 80x60 area, not at 0.5 s.
+      final off = await px(2.5, 20, 20);
+      final red = await px(1.5, 20, 20);
+      expect(red[0] > 180 && red[1] < 80 && red[2] < 80, isTrue, reason: '$red');
+      expect(off, isNot(red));
+      // Pixelate: the covered area loses its fine detail compared with the source frame.
+      Future<int> detail(String file) async {
+        final r = await Process.run('ffmpeg', ['-v', 'error', '-ss', '0.2', '-i', file, '-frames:v', '1',
+          '-vf', 'format=gray,crop=96:96:0:0', '-f', 'rawvideo', '-'], stdoutEncoding: null);
+        final g = r.stdout as List<int>;
+        var sum = 0;
+        for (var i = 1; i < g.length; i++) {
+          if (i % 96 != 0) sum += (g[i] - g[i - 1]).abs();
+        }
+        return sum;
+      }
+      final orig = await detail(noisy), pix = await detail(out);
+      expect(pix, lessThan(orig * 0.5), reason: 'source $orig vs pixelated $pix');
+    });
+
     test('fast stream-copies same-format clips', () async {
       final p = Project(clips: [clip(a, 1, 2, 4), clip(a, 3, 4, 4)]);
       final out = '${dir.path}/fast.mp4';
@@ -84,6 +226,15 @@ void main() {
       // Stream copy keeps B-frame reorder tail + AAC padding: ~0.1-0.2 s extra per segment.
       expect(info.duration.inMilliseconds, closeTo(2000, 400));
     });
+  });
+
+  test('overlapping atomic writes all succeed and leave no temp files', () async {
+    final dir = await Directory.systemTemp.createTemp('aw');
+    final f = File('${dir.path}/autosave.vproj');
+    await Future.wait([for (var i = 0; i < 20; i++) writeAtomic(f, 'v$i')]);
+    expect(f.readAsStringSync(), startsWith('v'));
+    expect(dir.listSync().length, 1);
+    await dir.delete(recursive: true);
   });
 
   test('runFfmpeg throws on bad input', () {

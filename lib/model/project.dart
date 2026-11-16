@@ -1,33 +1,144 @@
 import 'dart:convert';
 
+import 'overlay.dart';
+
+export 'overlay.dart';
+
 /// Shortest clip a trim or split may leave behind.
 const minClipLength = Duration(milliseconds: 100);
 
+/// Highest volume a clip may be boosted to (2 = 200 %).
+const maxVolume = 2.0;
+
+Duration _us(Object? v) => Duration(microseconds: (v as int?) ?? 0);
+
 /// A segment [start, end) of a source file placed on the main video track.
 class Clip {
-  Clip({required this.path, required this.start, required this.end, required this.sourceDuration});
+  Clip({
+    required this.path,
+    required this.start,
+    required this.end,
+    required this.sourceDuration,
+    this.volume = 1,
+    this.muted = false,
+    this.audioOffset = Duration.zero,
+    this.width = 0,
+    this.height = 0,
+  });
 
   final String path;
   Duration start;
   Duration end;
   final Duration sourceDuration;
 
+  /// Display size of the source (after rotation). 0 when unknown (projects saved before v3).
+  int width, height;
+
+  /// Original audio gain, 0..[maxVolume].
+  double volume;
+  bool muted;
+
+  /// Shifts the original audio against the picture; positive = audio later.
+  Duration audioOffset;
+
   Duration get length => end - start;
 
-  Clip copy() => Clip(path: path, start: start, end: end, sourceDuration: sourceDuration);
+  bool get hasAudioEdits => volume != 1 || muted || audioOffset != Duration.zero;
+
+  Clip copy() => Clip(
+        path: path,
+        start: start,
+        end: end,
+        sourceDuration: sourceDuration,
+        volume: volume,
+        muted: muted,
+        audioOffset: audioOffset,
+        width: width,
+        height: height,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'path': path,
+        'width': width,
+        'height': height,
+        'startUs': start.inMicroseconds,
+        'endUs': end.inMicroseconds,
+        'sourceUs': sourceDuration.inMicroseconds,
+        'volume': volume,
+        'muted': muted,
+        'audioOffsetUs': audioOffset.inMicroseconds,
+      };
+
+  factory Clip.fromJson(Map<String, dynamic> j) => Clip(
+        path: j['path'] as String,
+        start: _us(j['startUs']),
+        end: _us(j['endUs']),
+        sourceDuration: _us(j['sourceUs']),
+        volume: (j['volume'] as num?)?.toDouble() ?? 1,
+        muted: j['muted'] as bool? ?? false,
+        audioOffset: _us(j['audioOffsetUs']),
+        width: j['width'] as int? ?? 0,
+        height: j['height'] as int? ?? 0,
+      );
+}
+
+/// An extra sound (music, effect, voice) placed freely on the timeline at [at].
+class AudioClip {
+  AudioClip({
+    required this.path,
+    required this.start,
+    required this.end,
+    required this.sourceDuration,
+    required this.at,
+    this.volume = 1,
+    this.fadeIn = Duration.zero,
+    this.fadeOut = Duration.zero,
+  });
+
+  final String path;
+  Duration start;
+  Duration end;
+  final Duration sourceDuration;
+
+  /// Sequence time where this sound begins.
+  Duration at;
+  double volume;
+  Duration fadeIn;
+  Duration fadeOut;
+
+  Duration get length => end - start;
+  Duration get until => at + length;
+
+  /// Gain at sequence time [t], including fades; 0 outside the clip.
+  double gainAt(Duration t) {
+    if (t < at || t >= until) return 0;
+    var g = volume;
+    final inT = t - at, outT = until - t;
+    if (fadeIn > Duration.zero && inT < fadeIn) g *= inT.inMicroseconds / fadeIn.inMicroseconds;
+    if (fadeOut > Duration.zero && outT < fadeOut) g *= outT.inMicroseconds / fadeOut.inMicroseconds;
+    return g;
+  }
 
   Map<String, dynamic> toJson() => {
         'path': path,
         'startUs': start.inMicroseconds,
         'endUs': end.inMicroseconds,
         'sourceUs': sourceDuration.inMicroseconds,
+        'atUs': at.inMicroseconds,
+        'volume': volume,
+        'fadeInUs': fadeIn.inMicroseconds,
+        'fadeOutUs': fadeOut.inMicroseconds,
       };
 
-  factory Clip.fromJson(Map<String, dynamic> j) => Clip(
+  factory AudioClip.fromJson(Map<String, dynamic> j) => AudioClip(
         path: j['path'] as String,
-        start: Duration(microseconds: j['startUs'] as int),
-        end: Duration(microseconds: j['endUs'] as int),
-        sourceDuration: Duration(microseconds: j['sourceUs'] as int),
+        start: _us(j['startUs']),
+        end: _us(j['endUs']),
+        sourceDuration: _us(j['sourceUs']),
+        at: _us(j['atUs']),
+        volume: (j['volume'] as num?)?.toDouble() ?? 1,
+        fadeIn: _us(j['fadeInUs']),
+        fadeOut: _us(j['fadeOutUs']),
       );
 }
 
@@ -37,12 +148,36 @@ typedef ClipPos = ({int index, Duration source});
 /// Editable project, saved as `.vproj` JSON. Media is referenced by path, never copied.
 /// The main track is magnetic: clips play back to back with no gaps.
 class Project {
-  Project({List<Clip>? clips}) : clips = clips ?? [];
+  Project({List<Clip>? clips, List<AudioClip>? audio, List<OverlayItem>? overlays})
+      : clips = clips ?? [],
+        audio = audio ?? [],
+        overlays = overlays ?? [];
 
-  static const version = 1;
+  static const version = 3;
   final List<Clip> clips;
+  final List<AudioClip> audio;
 
+  /// Drawn in list order: later ones on top.
+  final List<OverlayItem> overlays;
+
+  /// Output frame aspect (width / height): the first clip's; 16:9 until known.
+  double get aspect {
+    final c = clips.firstOrNull;
+    return c == null || c.width == 0 || c.height == 0 ? 16 / 9 : c.width / c.height;
+  }
+
+  /// Length of the video track; also the exported length (extra audio past it is cut).
   Duration get duration => clips.fold(Duration.zero, (sum, c) => sum + c.length);
+
+  /// Rightmost point of any track, for sizing the timeline.
+  Duration get extent => [
+        duration,
+        for (final a in audio) a.until,
+        for (final o in overlays) o.to,
+      ].reduce((a, b) => a > b ? a : b);
+
+  /// True when output differs from the sources beyond cuts, so a stream copy cannot export it.
+  bool get needsReencode => overlays.isNotEmpty || audio.isNotEmpty || clips.any((c) => c.hasAudioEdits);
 
   /// Sequence time where clip [index] begins.
   Duration offsetOf(int index) => clips.take(index).fold(Duration.zero, (sum, c) => sum + c.length);
@@ -96,19 +231,73 @@ class Project {
     return to;
   }
 
+  /// Trims sound [i] to start at [source], keeping the remaining audio where it was on the timeline.
+  void setAudioStart(int i, Duration source) {
+    final a = audio[i];
+    // Can't reveal audio before sequence time 0.
+    final lo = a.start - a.at < Duration.zero ? Duration.zero : a.start - a.at;
+    final s = _clamp(source, lo, a.end - minClipLength);
+    a.at += s - a.start;
+    a.start = s;
+  }
+
+  void setAudioEnd(int i, Duration source) {
+    final a = audio[i];
+    a.end = _clamp(source, a.start + minClipLength, a.sourceDuration);
+  }
+
+  void moveAudio(int i, Duration at) => audio[i].at = at < Duration.zero ? Duration.zero : at;
+
+  List<int> audioLanes() => lanes([for (final a in audio) (a.at, a.until)]);
+
+  List<int> overlayLanes() => lanes([for (final o in overlays) (o.from, o.to)]);
+
+  /// Assigns each [start, end) span a lane so overlapping spans never share one. Returns lane per index.
+  static List<int> lanes(List<(Duration, Duration)> spans) {
+    final order = List.generate(spans.length, (i) => i)..sort((x, y) => spans[x].$1.compareTo(spans[y].$1));
+    final laneEnds = <Duration>[];
+    final lanes = List.filled(spans.length, 0);
+    for (final i in order) {
+      var lane = laneEnds.indexWhere((end) => end <= spans[i].$1);
+      if (lane < 0) {
+        lane = laneEnds.length;
+        laneEnds.add(Duration.zero);
+      }
+      laneEnds[lane] = spans[i].$2;
+      lanes[i] = lane;
+    }
+    return lanes;
+  }
+
+  /// Sets overlay [i]'s time range edges, keeping at least [minClipLength].
+  void setOverlayFrom(int i, Duration t) {
+    final o = overlays[i];
+    o.from = _clamp(t, Duration.zero, o.to - minClipLength);
+  }
+
+  void setOverlayTo(int i, Duration t) {
+    final o = overlays[i];
+    o.to = t < o.from + minClipLength ? o.from + minClipLength : t;
+  }
+
   static Duration _clamp(Duration v, Duration lo, Duration hi) => v < lo ? lo : (v > hi ? hi : v);
 
   Map<String, dynamic> toJson() => {
         'version': version,
         'clips': clips.map((c) => c.toJson()).toList(),
+        'audio': audio.map((a) => a.toJson()).toList(),
+        'overlays': overlays.map((o) => o.toJson()).toList(),
       };
 
   factory Project.fromJson(Map<String, dynamic> j) {
-    if (j['version'] != version) {
+    final v = j['version'];
+    if (v is! int || v < 1 || v > version) {
       throw FormatException('Unsupported project version: ${j['version']}');
     }
     return Project(
       clips: (j['clips'] as List).map((c) => Clip.fromJson(c as Map<String, dynamic>)).toList(),
+      audio: ((j['audio'] as List?) ?? []).map((a) => AudioClip.fromJson(a as Map<String, dynamic>)).toList(),
+      overlays: ((j['overlays'] as List?) ?? []).map((o) => OverlayItem.fromJson(o as Map<String, dynamic>)).toList(),
     );
   }
 

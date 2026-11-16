@@ -14,7 +14,9 @@ enum ExportMode {
 
 /// Builds FFmpeg args that render [p] to [out] with re-encoding.
 /// Output size and frame rate follow the first clip; others are letterboxed to fit.
-List<String> preciseArgs(Project p, List<MediaInfo> info, String out) {
+/// Extra sounds are mixed over the clips' own audio; anything past the video end is cut.
+/// [textPngs] maps overlay index to a pre-rendered PNG of that text box at output size.
+List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, String> textPngs = const {}}) {
   final w = info.first.width.isEven ? info.first.width : info.first.width + 1;
   final h = info.first.height.isEven ? info.first.height : info.first.height + 1;
   final fps = info.first.fps.toStringAsFixed(3);
@@ -22,24 +24,84 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out) {
   final filters = <String>[];
   final concatIn = StringBuffer();
   var input = 0;
+  int addInput(List<String> a) {
+    args.addAll(a);
+    return input++;
+  }
+
   for (var i = 0; i < p.clips.length; i++) {
     final c = p.clips[i];
     final len = _sec(c.length);
     // Input seeking with re-encode is frame-accurate and avoids decoding the skipped part.
-    args.addAll(['-ss', _sec(c.start), '-t', len, '-i', c.path]);
-    final v = input++;
+    final v = addInput(['-ss', _sec(c.start), '-t', len, '-i', c.path]);
     filters.add('[$v:v]scale=$w:$h:force_original_aspect_ratio=decrease,'
         'pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$fps,format=yuv420p[v$i]');
-    var a = v;
-    if (!info[i].hasAudio) {
+
+    final silent = !info[i].hasAudio || c.muted || c.volume == 0;
+    String audio;
+    if (silent) {
       // concat needs an audio stream per segment; give silent clips a silent track.
-      args.addAll(['-f', 'lavfi', '-t', len, '-i', 'anullsrc=r=48000:cl=stereo']);
-      a = input++;
+      audio = '[${addInput(['-f', 'lavfi', '-t', len, '-i', 'anullsrc=r=48000:cl=stereo'])}:a]';
+    } else if (c.audioOffset == Duration.zero) {
+      audio = '[$v:a]';
+    } else {
+      // Audio at clip time t comes from source t - offset; pad with silence if that is before 0.
+      final from = c.start - c.audioOffset;
+      final a = addInput(['-ss', _sec(from < Duration.zero ? Duration.zero : from), '-t', len, '-i', c.path]);
+      audio = from < Duration.zero ? '[$a:a]adelay=${-from.inMilliseconds}:all=1,' : '[$a:a]';
     }
-    filters.add('[$a:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=0:$len[a$i]');
+    filters.add('${audio}aresample=48000,aformat=channel_layouts=stereo,'
+        'volume=${c.volume.toStringAsFixed(3)},apad,atrim=0:$len,asetpts=PTS-STARTPTS[a$i]');
     concatIn.write('[v$i][a$i]');
   }
-  filters.add('${concatIn}concat=n=${p.clips.length}:v=1:a=1[v][a]');
+  final mix = p.audio.isNotEmpty;
+  final vOut = p.overlays.isEmpty ? 'v' : 'o0';
+  filters.add('${concatIn}concat=n=${p.clips.length}:v=1:a=1[$vOut][${mix ? 'base' : 'a'}]');
+
+  for (var k = 0; k < p.overlays.length; k++) {
+    final o = p.overlays[k];
+    final cur = 'o$k', next = k + 1 == p.overlays.length ? 'v' : 'o${k + 1}';
+    // Even pixel sizes keep chroma-subsampled crops/scales exact.
+    final ow = (o.w * w / 2).round() * 2, oh = (o.h * h / 2).round() * 2;
+    final x = posExpr(o, (kf) => kf.x * w), y = posExpr(o, (kf) => kf.y * h);
+    final enable = "enable='between(t,${_sec(o.from)},${_sec(o.to)})'";
+    switch (o.kind) {
+      case OverlayKind.pixelate:
+        final px = (o.block * h).round().clamp(2, 1 << 20);
+        filters.add('[$cur]split[m$k][c$k];'
+            "[c$k]crop=w=$ow:h=$oh:x='$x':y='$y',"
+            'scale=w=${(ow / px).ceil()}:h=${(oh / px).ceil()},scale=w=$ow:h=$oh:flags=neighbor[p$k];'
+            "[m$k][p$k]overlay=x='$x':y='$y':$enable[$next]");
+      case OverlayKind.text:
+      case OverlayKind.image:
+        final src = o.kind == OverlayKind.text ? textPngs[k] : o.path;
+        if (src == null) throw ArgumentError('Overlay $k has no image to draw');
+        // A single still input: overlay repeats its last frame (eof_action=repeat) for the whole range.
+        final n = addInput(['-i', src]);
+        filters.add('[$n:v]format=rgba,scale=w=$ow:h=$oh[i$k];'
+            "[$cur][i$k]overlay=x='$x':y='$y':$enable[$next]");
+    }
+  }
+
+  if (mix) {
+    final mixIn = StringBuffer('[base]');
+    for (var k = 0; k < p.audio.length; k++) {
+      final a = p.audio[k];
+      final n = addInput(['-ss', _sec(a.start), '-t', _sec(a.length), '-i', a.path]);
+      final len = a.length.inMicroseconds / 1e6;
+      final f = StringBuffer('[$n:a]aresample=48000,aformat=channel_layouts=stereo,volume=${a.volume.toStringAsFixed(3)}');
+      if (a.fadeIn > Duration.zero) f.write(',afade=t=in:d=${_sec(a.fadeIn)}');
+      if (a.fadeOut > Duration.zero) {
+        f.write(',afade=t=out:st=${(len - a.fadeOut.inMicroseconds / 1e6).toStringAsFixed(6)}:d=${_sec(a.fadeOut)}');
+      }
+      f.write(',adelay=${a.at.inMilliseconds}:all=1[x$k]');
+      filters.add(f.toString());
+      mixIn.write('[x$k]');
+    }
+    // normalize=0 keeps each track at the volume the user set instead of dividing by input count.
+    filters.add('${mixIn}amix=inputs=${p.audio.length + 1}:duration=first:normalize=0[a]');
+  }
+
   return [
     ...args,
     '-filter_complex', filters.join(';'),
@@ -51,16 +113,34 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out) {
   ];
 }
 
+/// FFmpeg expression for an overlay coordinate over time `t`: piecewise-linear between keyframes,
+/// holding the first/last value outside them. Commas are fine because callers single-quote it.
+String posExpr(OverlayItem o, double Function(Keyframe) px) {
+  final k = o.keys;
+  String v(Keyframe f) => px(f).toStringAsFixed(2);
+  var e = v(k.last);
+  for (var i = k.length - 2; i >= 0; i--) {
+    final a = k[i], b = k[i + 1];
+    final t0 = _sec(a.t), dt = ((b.t - a.t).inMicroseconds / 1e6).toStringAsFixed(6);
+    e = 'if(lt(t,${_sec(b.t)}),${v(a)}+(${v(b)}-${v(a)})*(t-$t0)/$dt,$e)';
+  }
+  return k.length == 1 ? e : 'if(lt(t,${_sec(k.first.t)}),${v(k.first)},$e)';
+}
+
 String _sec(Duration d) => (d.inMicroseconds / 1e6).toStringAsFixed(6);
 
 /// Exports [p] to [out]. [onProgress] gets 0..1.
-Future<void> exportProject(Project p, String out, ExportMode mode, {void Function(double)? onProgress}) async {
+Future<void> exportProject(Project p, String out, ExportMode mode,
+    {void Function(double)? onProgress, Map<int, String> textPngs = const {}}) async {
   final total = p.duration.inMicroseconds;
   void report(Duration t) => onProgress?.call((t.inMicroseconds / total).clamp(0, 1).toDouble());
 
+  if (mode == ExportMode.fast && p.needsReencode) {
+    throw ArgumentError('Fast export copies streams and cannot apply audio edits');
+  }
   if (mode == ExportMode.precise) {
     final info = [for (final c in p.clips) await probe(c.path)];
-    await runFfmpeg(preciseArgs(p, info, out), onTime: report);
+    await runFfmpeg(preciseArgs(p, info, out, textPngs: textPngs), onTime: report);
     return;
   }
 

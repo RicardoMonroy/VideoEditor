@@ -10,6 +10,9 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
 
 import 'editor/editor_controller.dart';
+import 'editor/preview.dart';
+import 'editor/properties.dart';
+import 'editor/text_paint.dart';
 import 'editor/timeline.dart';
 import 'model/project.dart';
 import 'services/export.dart';
@@ -65,11 +68,60 @@ class _EditorPageState extends State<EditorPage> {
     if (failed.isNotEmpty) _toast('No se pudo leer: ${failed.map(p.basename).join(', ')}');
   }
 
+  Future<void> _importAudio() async {
+    final files = await FilePicker.pickFiles(type: FileType.audio);
+    final paths = files.map((f) => f.path).whereType<String>().toList();
+    if (paths.isEmpty) return;
+    final failed = await c.importAudio(paths);
+    if (failed.isNotEmpty) _toast('No se pudo leer: ${failed.map(p.basename).join(', ')}');
+  }
+
+  Future<void> _toggleRecording() async {
+    if (c.recording) return c.stopRecording();
+    try {
+      if (!await c.startRecording()) _toast('Sin permiso para usar el micrófono');
+    } catch (e) {
+      debugPrint('$e');
+      _toast('No se pudo iniciar la grabación');
+    }
+  }
+
+  Future<void> _addImage() async {
+    final path = (await FilePicker.pickFile(type: FileType.image))?.path;
+    if (path == null) return;
+    if (await c.addImage(path) == null) _toast('No se pudo abrir la imagen');
+  }
+
+  Future<void> _addText() async {
+    final text = await _askText('Texto');
+    if (text != null && text.trim().isNotEmpty) c.addText(text);
+  }
+
+  Future<void> _editText(int i) async {
+    final text = await _askText(c.project.overlays[i].text);
+    if (text != null && text.trim().isNotEmpty) c.editText(i, text);
+  }
+
+  Future<String?> _askText(String initial) {
+    final ctl = TextEditingController(text: initial)..selection = TextSelection(baseOffset: 0, extentOffset: initial.length);
+    return showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Texto'),
+        content: TextField(controller: ctl, autofocus: true, maxLines: null, decoration: const InputDecoration(hintText: 'Escribe aquí (emojis también)')),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(context, ctl.text), child: const Text('Aceptar')),
+        ],
+      ),
+    );
+  }
+
   Future<void> _openProject() async {
     final path = (await FilePicker.pickFile())?.path;
     if (path == null) return;
     try {
-      c.loadProject(Project.decode(await File(path).readAsString()));
+      await c.loadProject(Project.decode(await File(path).readAsString()));
     } catch (e) {
       _toast('No se pudo abrir el proyecto: $e');
     }
@@ -99,11 +151,14 @@ class _EditorPageState extends State<EditorPage> {
             ),
           ),
           SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, ExportMode.fast),
-            child: const ListTile(
-              title: Text('Rápido, sin pérdida'),
-              subtitle: Text('Instantáneo, calidad original. El inicio se ajusta al keyframe anterior. '
-                  'Todos los clips deben tener el mismo formato.'),
+            onPressed: c.project.needsReencode ? null : () => Navigator.pop(context, ExportMode.fast),
+            child: ListTile(
+              enabled: !c.project.needsReencode,
+              title: const Text('Rápido, sin pérdida'),
+              subtitle: Text(c.project.needsReencode
+                  ? 'No disponible: el proyecto tiene cambios de audio.'
+                  : 'Instantáneo, calidad original. El inicio se ajusta al keyframe anterior. '
+                      'Todos los clips deben tener el mismo formato.'),
             ),
           ),
         ],
@@ -133,8 +188,19 @@ class _EditorPageState extends State<EditorPage> {
         ),
       ),
     );
+    final tmp = await Directory.systemTemp.createTemp('vtext');
     try {
-      await exportProject(c.project, out, mode, onProgress: (v) => progress.value = v);
+      // Text boxes are drawn by Flutter (same code as the preview) and composited by FFmpeg.
+      final first = c.project.clips.first;
+      final fw = (first.width / 2).ceil() * 2, fh = (first.height / 2).ceil() * 2;
+      final pngs = <int, String>{};
+      for (var i = 0; i < c.project.overlays.length; i++) {
+        if (c.project.overlays[i].kind != OverlayKind.text) continue;
+        final f = File('${tmp.path}/t$i.png');
+        await f.writeAsBytes(await renderTextPng(c.project.overlays[i], fw, fh));
+        pngs[i] = f.path;
+      }
+      await exportProject(c.project, out, mode, onProgress: (v) => progress.value = v, textPngs: pngs);
       if (mounted) Navigator.pop(context);
       _toast('Video exportado');
     } catch (e) {
@@ -143,6 +209,8 @@ class _EditorPageState extends State<EditorPage> {
       _toast(mode == ExportMode.fast
           ? 'Falló la exportación rápida. Si los clips tienen formatos distintos usa "Preciso".'
           : 'Falló la exportación. Revisa el registro.');
+    } finally {
+      await tmp.delete(recursive: true);
     }
   }
 
@@ -159,6 +227,7 @@ class _EditorPageState extends State<EditorPage> {
           const SingleActivator(LogicalKeyboardKey.keyO): c.endHere,
           const SingleActivator(LogicalKeyboardKey.delete): c.deleteSelected,
           const SingleActivator(LogicalKeyboardKey.keyZ, control: true): c.undo,
+          const SingleActivator(LogicalKeyboardKey.keyR): _toggleRecording,
         },
         child: Focus(
           autofocus: true,
@@ -197,10 +266,11 @@ class _EditorPageState extends State<EditorPage> {
       );
 
   Widget _editor() {
-    final sel = c.selected != null;
+    final sel = c.selected != null || c.selectedAudio != null || c.selectedOverlay != null;
+    final selVideo = c.selected != null;
     return Column(
       children: [
-        Expanded(child: Video(controller: video, controls: NoVideoControls)),
+        Expanded(child: Preview(c: c, video: video, onEditText: _editText)),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Text('${_fmt(c.position)} / ${_fmt(c.project.duration)}',
@@ -223,10 +293,11 @@ class _EditorPageState extends State<EditorPage> {
         Row(
           children: [
             IconButton(tooltip: 'Alejar', icon: const Icon(Icons.zoom_out), onPressed: () => _timeline.currentState?.zoom(1 / 1.5)),
-            Expanded(child: SizedBox(height: TimelineState.height + 16, child: Timeline(key: _timeline, c: c))),
+            Expanded(child: Timeline(key: _timeline, c: c)),
             IconButton(tooltip: 'Acercar', icon: const Icon(Icons.zoom_in), onPressed: () => _timeline.currentState?.zoom(1.5)),
           ],
         ),
+        Properties(c: c, onEditText: _editText),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -237,8 +308,14 @@ class _EditorPageState extends State<EditorPage> {
               _action(Icons.last_page, 'Fin aquí', c.endHere),
               _action(Icons.content_cut, 'Dividir', c.splitAtPlayhead),
               _action(Icons.delete, 'Borrar', sel ? c.deleteSelected : null),
-              _action(Icons.arrow_back, 'Mover', sel ? () => c.moveSelected(-1) : null),
-              _action(Icons.arrow_forward, 'Mover', sel ? () => c.moveSelected(1) : null),
+              _action(Icons.arrow_back, 'Mover', selVideo ? () => c.moveSelected(-1) : null),
+              _action(Icons.arrow_forward, 'Mover', selVideo ? () => c.moveSelected(1) : null),
+              _action(Icons.title, 'Texto', _addText),
+              _action(Icons.add_photo_alternate, 'Imagen', _addImage),
+              _action(Icons.blur_on, 'Pixelar', c.addPixelate),
+              _action(Icons.library_music, 'Audio', _importAudio),
+              _action(c.recording ? Icons.stop_circle : Icons.mic, c.recording ? 'Detener' : 'Grabar voz', _toggleRecording,
+                  color: c.recording ? Colors.redAccent : null),
               _action(Icons.undo, 'Deshacer', c.canUndo ? c.undo : null),
             ],
           ),
@@ -247,14 +324,14 @@ class _EditorPageState extends State<EditorPage> {
     );
   }
 
-  Widget _action(IconData icon, String label, VoidCallback? onTap) => InkWell(
+  Widget _action(IconData icon, String label, VoidCallback? onTap, {Color? color}) => InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(8),
         child: Opacity(
           opacity: onTap == null ? 0.38 : 1,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            child: Column(children: [Icon(icon), const SizedBox(height: 2), Text(label, style: const TextStyle(fontSize: 12))]),
+            child: Column(children: [Icon(icon, color: color), const SizedBox(height: 2), Text(label, style: const TextStyle(fontSize: 12))]),
           ),
         ),
       );

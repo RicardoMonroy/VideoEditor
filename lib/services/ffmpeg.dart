@@ -74,17 +74,20 @@ Future<String> runFfprobe(List<String> args) async {
 class MediaInfo {
   MediaInfo({required this.duration, required this.width, required this.height, required this.fps, required this.hasAudio});
   final Duration duration;
+
+  /// Width is 0 for audio-only files.
+  bool get hasVideo => width > 0;
   final int width;
   final int height;
   final double fps;
   final bool hasAudio;
 }
 
-/// Reads duration, size, frame rate and audio presence of a video file.
+/// Reads duration, size, frame rate and audio presence of a media file.
 Future<MediaInfo> probe(String path) async {
   final out = await runFfprobe([
     '-v', 'error',
-    '-show_entries', 'format=duration:stream=codec_type,width,height,avg_frame_rate:stream_side_data=rotation',
+    '-show_entries', 'format=duration:stream=codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation',
     '-of', 'json',
     path,
   ]);
@@ -94,10 +97,14 @@ Future<MediaInfo> probe(String path) async {
 MediaInfo parseProbe(String json) {
   final j = jsonDecode(json) as Map<String, dynamic>;
   final streams = (j['streams'] as List).cast<Map<String, dynamic>>();
-  final v = streams.firstWhere((s) => s['codec_type'] == 'video', orElse: () => throw const FormatException('No video stream'));
+  // Cover art in music files is a video stream flagged attached_pic; it is not a video track.
+  final v = streams
+          .where((s) => s['codec_type'] == 'video' && (s['disposition']?['attached_pic'] ?? 0) == 0)
+          .firstOrNull ??
+      const <String, dynamic>{};
   final fr = (v['avg_frame_rate'] as String? ?? '30/1').split('/');
   final fps = fr.length == 2 && double.parse(fr[1]) != 0 ? double.parse(fr[0]) / double.parse(fr[1]) : 30.0;
-  var w = v['width'] as int, h = v['height'] as int;
+  var w = v['width'] as int? ?? 0, h = v['height'] as int? ?? 0;
   // Phone videos store portrait as landscape + rotation metadata; FFmpeg autorotates, so swap.
   final rot = ((v['side_data_list'] as List?)?.cast<Map<String, dynamic>>() ?? [])
       .map((d) => d['rotation'])

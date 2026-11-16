@@ -1,12 +1,16 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:record/record.dart';
 
 import '../model/project.dart';
+import '../services/atomic_write.dart';
 import '../services/ffmpeg.dart';
+import 'text_paint.dart';
 
 /// Owns the project, the preview player and undo history.
 /// The preview plays one source file at a time and hops between clips itself,
@@ -15,11 +19,15 @@ class EditorController extends ChangeNotifier {
   EditorController() {
     final native = player.platform;
     // Exact (non-keyframe) seeks, so the preview shows the frame we cut at.
-    if (native is NativePlayer) unawaited(native.setProperty('hr-seek', 'yes'));
+    if (native is NativePlayer) {
+      unawaited(native.setProperty('hr-seek', 'yes'));
+      unawaited(native.setProperty('volume-max', '${(maxVolume * 100).round()}'));
+    }
     _subs = [
       player.stream.position.listen(_onPlayerPosition),
       player.stream.playing.listen((p) {
         playing = p;
+        if (!p) _syncAudio();
         notifyListeners();
       }),
     ];
@@ -31,13 +39,20 @@ class EditorController extends ChangeNotifier {
   Project project = Project();
   Duration position = Duration.zero;
   bool playing = false;
+  /// Selected video clip; at most one of [selected] / [selectedAudio] / [selectedOverlay] is set.
   int? selected;
+  int? selectedAudio;
+  int? selectedOverlay;
+  bool recording = false;
 
   int? _loadedIndex;
   String? _loadedPath;
   bool _seeking = false;
   Duration? _pendingSeek;
   final _undo = <String>[];
+  // One preview player per extra sound; keyed by identity, pruned when sounds disappear.
+  final _audioPlayers = <AudioClip, Player>{};
+  final _recorder = AudioRecorder();
 
   bool get canUndo => _undo.isNotEmpty;
 
@@ -64,6 +79,7 @@ class EditorController extends ChangeNotifier {
     try {
       final path = project.clips[index].path;
       _loadedIndex = index;
+      _applyClipAudio();
       if (path != _loadedPath) {
         _loadedPath = path;
         await player.open(Media(path), play: false);
@@ -74,6 +90,46 @@ class EditorController extends ChangeNotifier {
       await player.seek(source);
     } finally {
       _seeking = false;
+    }
+  }
+
+  void _applyClipAudio() {
+    final i = _loadedIndex;
+    if (i == null || i >= project.clips.length) return;
+    final c = project.clips[i];
+    unawaited(player.setVolume(recording || c.muted ? 0 : c.volume * 100));
+    final native = player.platform;
+    if (native is NativePlayer) {
+      unawaited(native.setProperty('audio-delay', (c.audioOffset.inMicroseconds / 1e6).toString()));
+    }
+  }
+
+  /// Keeps each extra sound's player in step with the playhead.
+  void _syncAudio() {
+    final live = project.audio.toSet();
+    for (final gone in _audioPlayers.keys.where((a) => !live.contains(a)).toList()) {
+      unawaited(_audioPlayers.remove(gone)!.dispose());
+    }
+    for (final a in project.audio) {
+      final want = playing && !recording && position >= a.at && position < a.until;
+      final pl = _audioPlayers[a];
+      if (!want) {
+        if (pl != null && pl.state.playing) unawaited(pl.pause());
+        continue;
+      }
+      final src = a.start + (position - a.at);
+      if (pl == null) {
+        final np = _audioPlayers[a] = Player();
+        unawaited(np.open(Media(a.path), play: false).then((_) async {
+          await np.seek(a.start + (position - a.at));
+          if (playing) await np.play();
+        }));
+        continue;
+      }
+      unawaited(pl.setVolume(a.gainAt(position) * 100));
+      // Re-seek only on real drift; constant small seeks would stutter.
+      if ((pl.state.position - src).abs() > const Duration(milliseconds: 150)) unawaited(pl.seek(src));
+      if (!pl.state.playing) unawaited(pl.play());
     }
   }
 
@@ -93,6 +149,8 @@ class EditorController extends ChangeNotifier {
     }
     final clamped = pos < c.start ? c.start : (pos > c.end ? c.end : pos);
     position = project.offsetOf(i) + (clamped - c.start);
+    if (recording && position >= project.duration - const Duration(milliseconds: 60)) unawaited(stopRecording());
+    _syncAudio();
     notifyListeners();
   }
 
@@ -135,6 +193,9 @@ class EditorController extends ChangeNotifier {
 
   void _afterEdit() {
     if (selected != null && selected! >= project.clips.length) selected = null;
+    if (selectedAudio != null && selectedAudio! >= project.audio.length) selectedAudio = null;
+    if (selectedOverlay != null && selectedOverlay! >= project.overlays.length) selectedOverlay = null;
+    _applyClipAudio();
     if (position > project.duration) position = project.duration;
     notifyListeners();
     unawaited(_autosave());
@@ -155,7 +216,9 @@ class EditorController extends ChangeNotifier {
     for (final p in paths) {
       try {
         final info = await probe(p);
-        clips.add(Clip(path: p, start: Duration.zero, end: info.duration, sourceDuration: info.duration));
+        if (!info.hasVideo) throw const FormatException('no video');
+        clips.add(Clip(
+            path: p, start: Duration.zero, end: info.duration, sourceDuration: info.duration, width: info.width, height: info.height));
       } catch (_) {
         failed.add(p);
       }
@@ -164,8 +227,146 @@ class EditorController extends ChangeNotifier {
     return failed;
   }
 
+  /// Adds sound files at the playhead. Returns files that could not be read.
+  Future<List<String>> importAudio(List<String> paths) async {
+    final failed = <String>[];
+    final added = <AudioClip>[];
+    for (final p in paths) {
+      try {
+        final info = await probe(p);
+        if (!info.hasAudio) throw const FormatException('no audio');
+        added.add(AudioClip(path: p, start: Duration.zero, end: info.duration, sourceDuration: info.duration, at: position));
+      } catch (_) {
+        failed.add(p);
+      }
+    }
+    if (added.isNotEmpty) {
+      _edit(() {
+        project.audio.addAll(added);
+        selected = selectedOverlay = null;
+        selectedAudio = project.audio.length - 1;
+      });
+    }
+    return failed;
+  }
+
   void select(int? index) {
     selected = index;
+    selectedAudio = selectedOverlay = null;
+    notifyListeners();
+  }
+
+  void selectAudio(int? index) {
+    selectedAudio = index;
+    selected = selectedOverlay = null;
+    notifyListeners();
+  }
+
+  void selectOverlay(int? index) {
+    selectedOverlay = index;
+    selected = selectedAudio = null;
+    notifyListeners();
+  }
+
+  // ---- Overlays ----
+
+  static const _defaultOverlayLength = Duration(seconds: 3);
+
+  int _addOverlay(OverlayItem o) {
+    _edit(() {
+      project.overlays.add(o);
+      selected = selectedAudio = null;
+      selectedOverlay = project.overlays.length - 1;
+    });
+    return project.overlays.length - 1;
+  }
+
+  ({Duration from, Duration to}) _newRange() {
+    var to = position + _defaultOverlayLength;
+    if (to > project.duration && project.duration - position >= minClipLength) to = project.duration;
+    return (from: position, to: to);
+  }
+
+  /// Adds a text box at the playhead. Returns its index.
+  int addText(String text) {
+    final r = _newRange();
+    final o = OverlayItem(
+        kind: OverlayKind.text, from: r.from, to: r.to, w: 0.6, h: 0.1, keys: [Keyframe(r.from, 0.2, 0.75)], text: text);
+    o.setSize(o.w, fitTextHeight(o, project.aspect));
+    return _addOverlay(o);
+  }
+
+  /// Adds an image/sticker at the playhead, keeping its aspect ratio. Null if the file isn't an image.
+  Future<int?> addImage(String path) async {
+    final double ratio; // image height / width
+    try {
+      final codec = await ui.instantiateImageCodec(await File(path).readAsBytes());
+      final img = (await codec.getNextFrame()).image;
+      ratio = img.height / img.width;
+      img.dispose();
+    } catch (_) {
+      return null;
+    }
+    final r = _newRange();
+    const w = 0.3;
+    final h = (w * project.aspect * ratio).clamp(0.02, 1.0);
+    return _addOverlay(OverlayItem(
+        kind: OverlayKind.image, from: r.from, to: r.to, w: w, h: h, keys: [Keyframe(r.from, (1 - w) / 2, (1 - h) / 2)], path: path));
+  }
+
+  int addPixelate() {
+    final r = _newRange();
+    return _addOverlay(
+        OverlayItem(kind: OverlayKind.pixelate, from: r.from, to: r.to, w: 0.25, h: 0.25, keys: [Keyframe(r.from, 0.375, 0.375)]));
+  }
+
+  /// Live drag of a box in the preview (wrap in [beginTrim]/[endTrim]). Deltas are normalized.
+  void moveOverlay(int i, double dx, double dy) {
+    final o = project.overlays[i];
+    final p = o.posAt(position);
+    o.setPos(position, p.x + dx, p.y + dy);
+    notifyListeners();
+  }
+
+  void resizeOverlay(int i, double dw, double dh) {
+    final o = project.overlays[i];
+    o.setSize(o.w + dw, o.h + dh);
+    // Text height follows its wrapped content, not the drag.
+    if (o.kind == OverlayKind.text) o.setSize(o.w, fitTextHeight(o, project.aspect));
+    notifyListeners();
+  }
+
+  void editText(int i, String text) => _edit(() {
+        final o = project.overlays[i]..text = text;
+        o.setSize(o.w, fitTextHeight(o, project.aspect));
+      });
+
+  /// Refits a text box after a style change made through [live] or [change].
+  void refitText(int i) {
+    final o = project.overlays[i];
+    if (o.kind == OverlayKind.text) o.setSize(o.w, fitTextHeight(o, project.aspect));
+  }
+
+  void removeKeyframeHere(int i) {
+    final o = project.overlays[i];
+    final k = o.keyAt(position);
+    if (k < 0 || o.keys.length < 2) return;
+    _edit(() => o.keys.removeAt(k));
+  }
+
+  // Timeline bar drags.
+  void dragOverlayMove(int i, Duration delta) {
+    project.overlays[i].shift(delta);
+    notifyListeners();
+  }
+
+  void dragOverlayFrom(int i, Duration delta) {
+    project.setOverlayFrom(i, project.overlays[i].from + delta);
+    notifyListeners();
+  }
+
+  void dragOverlayTo(int i, Duration delta) {
+    project.setOverlayTo(i, project.overlays[i].to + delta);
     notifyListeners();
   }
 
@@ -203,6 +404,22 @@ class EditorController extends ChangeNotifier {
   }
 
   void deleteSelected() {
+    final oi = selectedOverlay;
+    if (oi != null) {
+      _edit(() {
+        project.overlays.removeAt(oi);
+        selectedOverlay = null;
+      });
+      return;
+    }
+    final ai = selectedAudio;
+    if (ai != null) {
+      _edit(() {
+        project.audio.removeAt(ai);
+        selectedAudio = null;
+      });
+      return;
+    }
     final i = selected;
     if (i == null) return;
     _edit(() {
@@ -244,6 +461,32 @@ class EditorController extends ChangeNotifier {
     unawaited(_showCoalesced(index, c.end - const Duration(milliseconds: 1)));
   }
 
+  // Extra sound drags: body moves it, edges trim it.
+  void dragAudioMove(int i, Duration delta) {
+    project.moveAudio(i, project.audio[i].at + delta);
+    notifyListeners();
+  }
+
+  void dragAudioStart(int i, Duration delta) {
+    project.setAudioStart(i, project.audio[i].start + delta);
+    notifyListeners();
+  }
+
+  void dragAudioEnd(int i, Duration delta) {
+    project.setAudioEnd(i, project.audio[i].end + delta);
+    notifyListeners();
+  }
+
+  /// Applies a property change as one undo step (buttons, toggles).
+  void change(void Function(Project p) f) => _edit(() => f(project));
+
+  /// Live property change (slider drag): wrap a series in [beginTrim]/[endTrim].
+  void live(void Function(Project p) f) {
+    f(project);
+    _applyClipAudio();
+    notifyListeners();
+  }
+
   void endTrim() {
     if (_undo.isNotEmpty && _undo.last == project.encode()) _undo.removeLast();
     _afterEdit();
@@ -254,16 +497,83 @@ class EditorController extends ChangeNotifier {
     await _show(index, source);
   }
 
+  // ---- Voice recording ----
+
+  /// Records the mic from the playhead while the video plays silently (avoids echo without headphones).
+  /// Returns false if mic permission is denied.
+  Future<bool> startRecording() async {
+    if (recording || project.clips.isEmpty) return true;
+    if (!await _recorder.hasPermission()) return false;
+    final dir = await Directory('${(await getApplicationSupportDirectory()).path}/recordings').create(recursive: true);
+    final path = '${dir.path}/voz_${DateTime.now().millisecondsSinceEpoch}.m4a';
+    if (position >= project.duration - const Duration(milliseconds: 100)) await seek(Duration.zero);
+    recording = true;
+    _applyClipAudio();
+    // Start the picture first so the voice is captured over moving video.
+    await player.play();
+    if (!player.state.playing) {
+      await player.stream.playing.firstWhere((p) => p).timeout(const Duration(seconds: 2), onTimeout: () => true);
+    }
+    try {
+      await _recorder.start(const RecordConfig(encoder: AudioEncoder.aacLc), path: path);
+    } catch (_) {
+      recording = false;
+      await player.pause();
+      _applyClipAudio();
+      rethrow;
+    }
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> stopRecording() async {
+    if (!recording) return;
+    recording = false;
+    // Anchor the take by its end: capture stops when stop() is called, but its start lags start()
+    // by a variable amount (measured ~0.2 s with parecord), so the start is not a reliable anchor.
+    final stopAt = position;
+    final path = await _recorder.stop();
+    await player.pause();
+    _applyClipAudio();
+    notifyListeners();
+    if (path == null) return;
+    final info = await probe(path);
+    final at = stopAt - info.duration;
+    _edit(() {
+      project.audio.add(AudioClip(
+          path: path, start: Duration.zero, end: info.duration, sourceDuration: info.duration, at: at < Duration.zero ? Duration.zero : at));
+      selected = selectedOverlay = null;
+      selectedAudio = project.audio.length - 1;
+    });
+  }
+
   void newProject() => _edit(() {
         project = Project();
-        selected = null;
+        selected = selectedAudio = selectedOverlay = null;
         position = Duration.zero;
         _loadedIndex = null;
       });
 
-  void loadProject(Project p) => _edit(() {
+  /// Fills in frame sizes for clips saved before sizes were stored (project v1/v2).
+  Future<void> _fillSizes(Project p) async {
+    for (final c in p.clips.where((c) => c.width == 0)) {
+      try {
+        final info = await probe(c.path);
+        c
+          ..width = info.width
+          ..height = info.height;
+      } catch (_) {}
+    }
+  }
+
+  Future<void> loadProject(Project p) async {
+    await _fillSizes(p);
+    _load(p);
+  }
+
+  void _load(Project p) => _edit(() {
         project = p;
-        selected = null;
+        selected = selectedAudio = selectedOverlay = null;
         position = Duration.zero;
         _loadedIndex = null;
       });
@@ -272,12 +582,19 @@ class EditorController extends ChangeNotifier {
 
   static Future<File> _autosaveFile() async => File('${(await getApplicationSupportDirectory()).path}/autosave.vproj');
 
-  Future<void> _autosave() async {
-    final f = await _autosaveFile();
-    // Write then rename so a crash mid-write never corrupts the last good save.
-    final tmp = File('${f.path}.tmp');
-    await tmp.writeAsString(project.encode());
-    await tmp.rename(f.path);
+  Future<void> _saving = Future.value();
+
+  /// Queues a save of the current project. Saves run one at a time so an older
+  /// snapshot can never land after a newer one; a failed save is logged, not fatal.
+  Future<void> _autosave() {
+    final text = project.encode();
+    return _saving = _saving.then((_) async {
+      try {
+        await writeAtomic(await _autosaveFile(), text);
+      } catch (e) {
+        debugPrint('Autosave failed: $e');
+      }
+    });
   }
 
   /// Restores the last session, dropping clips whose source file is gone.
@@ -287,6 +604,9 @@ class EditorController extends ChangeNotifier {
       if (!await f.exists()) return;
       final p = Project.decode(await f.readAsString());
       p.clips.removeWhere((c) => !File(c.path).existsSync());
+      p.audio.removeWhere((a) => !File(a.path).existsSync());
+      p.overlays.removeWhere((o) => o.path != null && !File(o.path!).existsSync());
+      await _fillSizes(p);
       project = p;
       if (p.clips.isNotEmpty) await seek(Duration.zero);
       notifyListeners();
@@ -301,6 +621,10 @@ class EditorController extends ChangeNotifier {
       unawaited(s.cancel());
     }
     unawaited(player.dispose());
+    for (final pl in _audioPlayers.values) {
+      unawaited(pl.dispose());
+    }
+    unawaited(_recorder.dispose());
     super.dispose();
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../model/project.dart';
@@ -62,16 +63,31 @@ List<String> preciseArgs(
     return input++;
   }
 
+  // Each clip becomes one segment. Cross transitions borrow "handles": half the transition of extra source
+  // on each side of the cut, so the blend is centred on the cut and the total length doesn't change.
+  // Where the source has no extra material (clip starts at 0 / ends at the file's end), the edge frame is held.
+  final segLen = <Duration>[];
   for (var i = 0; i < p.clips.length; i++) {
     final c = p.clips[i];
-    final len = _sec(c.length); // on the timeline, after speed
-    final srcLen = _sec(c.sourceLength);
-    // Transition halves: out of this clip, and into it from the previous one.
     final prev = i > 0 ? p.clips[i - 1] : null;
-    final outHalf = c.transition == Transition.none ? null : c.transitionLength * 0.5;
-    final inHalf = prev == null || prev.transition == Transition.none ? null : prev.transitionLength * 0.5;
+    final last = i == p.clips.length - 1;
+    // Dip halves: out of this clip, and into it from the previous one.
+    final outHalf = c.transition.isDip ? c.transitionLength * 0.5 : null;
+    final inHalf = prev != null && prev.transition.isDip ? prev.transitionLength * 0.5 : null;
+    final head = prev != null && prev.transition.isCross ? prev.transitionLength * 0.5 : Duration.zero;
+    final tail = !last && c.transition.isCross ? c.transitionLength * 0.5 : Duration.zero;
+    Duration src(Duration timeline) => timeline * c.speed; // timeline time -> source time
+    Duration min(Duration a, Duration b) => a < b ? a : b;
+    final availHead = min(head, c.start * (1 / c.speed));
+    final availTail = min(tail, (c.sourceDuration - c.end) * (1 / c.speed));
+    final holdHead = head - availHead, holdTail = tail - availTail;
+    final seg = c.length + head + tail;
+    segLen.add(seg);
+    final len = _sec(seg); // on the timeline, after speed, handles included
+    final inStart = c.start - src(availHead);
+    final srcLen = _sec(c.sourceLength + src(availHead + availTail));
     // Input seeking with re-encode is frame-accurate and avoids decoding the skipped part.
-    final v = addInput(['-ss', _sec(c.start), '-t', srcLen, '-i', c.path]);
+    final v = addInput(['-ss', _sec(inStart), '-t', srcLen, '-i', c.path]);
     if (video) {
       final vf = StringBuffer('[$v:v]');
       vf.write(switch (c.rotation % 4) {
@@ -82,13 +98,15 @@ List<String> preciseArgs(
       });
       if (c.speed != 1) vf.write('setpts=(PTS-STARTPTS)/${c.speed},');
       vf.write('scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$fps');
+      if (holdHead > Duration.zero) vf.write(',tpad=start_mode=clone:start_duration=${_sec(holdHead)}');
+      if (holdTail > Duration.zero) vf.write(',tpad=stop_mode=clone:stop_duration=${_sec(holdTail)}');
       if (c.hasColor) {
         vf.write(
           ',eq=brightness=${c.brightness.toStringAsFixed(3)}:contrast=${c.contrast.toStringAsFixed(3)}:saturation=${c.saturation.toStringAsFixed(3)}',
         );
       }
       if (inHalf != null) vf.write(',fade=t=in:st=0:d=${_sec(inHalf)}:color=${prev!.transition.name}');
-      if (outHalf != null) vf.write(',fade=t=out:st=${_sec(c.length - outHalf)}:d=${_sec(outHalf)}:color=${c.transition.name}');
+      if (outHalf != null) vf.write(',fade=t=out:st=${_sec(seg - outHalf)}:d=${_sec(outHalf)}:color=${c.transition.name}');
       vf.write(',format=yuv420p[v$i]');
       filters.add(vf.toString());
     }
@@ -97,36 +115,51 @@ List<String> preciseArgs(
     final silent = !info[i].hasAudio || c.muted || c.volume == 0;
     String aIn;
     if (silent) {
-      // concat needs an audio stream per segment; give silent clips a silent track.
+      // Every segment needs an audio stream to join; give silent clips a silent track.
       aIn = '[${addInput(['-f', 'lavfi', '-t', srcLen, '-i', 'anullsrc=r=48000:cl=stereo'])}:a]';
     } else if (c.audioOffset == Duration.zero) {
       aIn = '[$v:a]';
     } else {
       // Audio at clip time t comes from source t - offset; pad with silence if that is before 0.
-      final from = c.start - c.audioOffset;
+      final from = inStart - c.audioOffset;
       final a = addInput(['-ss', _sec(from < Duration.zero ? Duration.zero : from), '-t', srcLen, '-i', c.path]);
       aIn = from < Duration.zero ? '[$a:a]adelay=${-from.inMilliseconds}:all=1,' : '[$a:a]';
     }
     final af = StringBuffer('${aIn}aresample=48000,aformat=channel_layouts=stereo,');
     if (c.speed != 1) af.write('${atempo(c.speed)},');
+    // Held (missing) head frames get silence in front, so sound stays in sync with the picture.
+    if (holdHead > Duration.zero) af.write('adelay=${holdHead.inMilliseconds}:all=1,');
     af.write('volume=${c.volume.toStringAsFixed(3)},apad,atrim=0:$len,asetpts=PTS-STARTPTS');
     if (inHalf != null) af.write(',afade=t=in:st=0:d=${_sec(inHalf)}');
-    if (outHalf != null) af.write(',afade=t=out:st=${_sec(c.length - outHalf)}:d=${_sec(outHalf)}');
+    if (outHalf != null) af.write(',afade=t=out:st=${_sec(seg - outHalf)}:d=${_sec(outHalf)}');
     filters.add('$af[a$i]');
   }
-  // concat wants [v0][a0][v1][a1]...; rebuild in that order from what was produced.
-  final order = StringBuffer();
-  for (var i = 0; i < p.clips.length; i++) {
-    if (video) order.write('[v$i]');
-    if (audio) order.write('[a$i]');
+
+  // Join segments left to right: a cross transition overlaps the pair by its length (xfade / acrossfade),
+  // anything else is a plain join.
+  var vcur = 'v0', acur = 'a0';
+  var acc = segLen.first;
+  for (var i = 1; i < p.clips.length; i++) {
+    final t = p.clips[i - 1].transition, d = p.clips[i - 1].transitionLength;
+    if (t.isCross) {
+      if (video) filters.add('[$vcur][v$i]xfade=transition=${t.xfade}:duration=${_sec(d)}:offset=${_sec(acc - d)}[vj$i]');
+      if (audio) filters.add('[$acur][a$i]acrossfade=d=${_sec(d)}:c1=tri:c2=tri[aj$i]');
+      acc += segLen[i] - d;
+    } else {
+      filters.add(
+        '${video ? '[$vcur]' : ''}${audio ? '[$acur]' : ''}${video ? '[v$i]' : ''}${audio ? '[a$i]' : ''}'
+        'concat=n=2:v=${video ? 1 : 0}:a=${audio ? 1 : 0}${video ? '[vj$i]' : ''}${audio ? '[aj$i]' : ''}',
+      );
+      acc += segLen[i];
+    }
+    vcur = 'vj$i';
+    acur = 'aj$i';
   }
   final mix = audio && p.audio.isNotEmpty;
   var cur = 'c'; // running video label
   var aLabel = mix ? 'base' : 'a';
-  filters.add(
-    '${order}concat=n=${p.clips.length}:v=${video ? 1 : 0}:a=${audio ? 1 : 0}'
-    '${video ? '[c]' : ''}${audio ? '[$aLabel]' : ''}',
-  );
+  if (video) filters.add('[$vcur]null[c]');
+  if (audio) filters.add('[$acur]anull[$aLabel]');
 
   for (var k = 0; k < (video ? p.overlays.length : 0); k++) {
     final o = p.overlays[k];
@@ -146,8 +179,10 @@ List<String> preciseArgs(
         );
         cur = next;
       case OverlayKind.text:
+      case OverlayKind.sticker:
       case OverlayKind.image:
-        final src = o.kind == OverlayKind.text ? textPngs[k] : o.path;
+        // Text and stickers are drawn by Flutter into PNGs beforehand; images are used as they are.
+        final src = o.kind == OverlayKind.image ? o.path : textPngs[k];
         if (src == null) throw ArgumentError('Overlay $k has no image to draw');
         final String fade;
         final int n;
@@ -162,9 +197,25 @@ List<String> preciseArgs(
           n = addInput(['-i', src]);
           fade = '';
         }
+        // Rotation grows the picture to its rotated bounding box (transparent corners);
+        // shifting by half the growth keeps it turning around the box centre, as in the preview.
+        final a = (o.angle * math.pi / 180).toStringAsFixed(6);
+        final rot = o.angle == 0 ? '' : ',rotate=a=$a:ow=rotw($a):oh=roth($a):c=none';
+        // Entry/exit motion, same curve as OverlayItem.animPose: e = (1 - k)², k = 0→1 over the fade.
+        final animated = o.fade > Duration.zero && o.anim != OverlayAnim.fade;
+        final d = _sec(o.fade);
+        final e = "pow(1-clip(min((t-${_sec(o.from)})/$d,(${_sec(o.to)}-t)/$d),0,1),2)";
+        final zoom = animated && o.anim == OverlayAnim.zoom
+            ? ",scale=w='iw*(1-${OverlayItem.zoomBy}*$e)':h='ih*(1-${OverlayItem.zoomBy}*$e)':eval=frame"
+            : '';
+        // Rotating or zooming changes the picture's size; centring on the box keeps it turning/growing in place.
+        final centred = o.angle != 0 || zoom.isNotEmpty;
+        var rx = centred ? '($x)+($ow-overlay_w)/2' : x, ry = centred ? '($y)+($oh-overlay_h)/2' : y;
+        if (animated && o.anim == OverlayAnim.slideUp) ry = '$ry+${(OverlayItem.slideUpBy * h).toStringAsFixed(2)}*$e';
+        if (animated && o.anim == OverlayAnim.slideLeft) rx = '$rx-${(OverlayItem.slideLeftBy * w).toStringAsFixed(2)}*$e';
         filters.add(
-          '[$n:v]format=rgba,scale=w=$ow:h=$oh$fade[i$k];'
-          "[$cur][i$k]overlay=x='$x':y='$y':$enable[$next]",
+          '[$n:v]format=rgba,scale=w=$ow:h=$oh$fade$rot$zoom[i$k];'
+          "[$cur][i$k]overlay=x='$rx':y='$ry':$enable[$next]",
         );
         cur = next;
     }
@@ -206,8 +257,10 @@ List<String> preciseArgs(
     final (:w, :h) = analysis.size(outputSize(p, info.first));
     // trim + fps inside the graph, so frame k is exactly the picture at from + k/fps
     // (output -ss/-r picked frames ~0.1 s late, which would make tracked boxes lag).
-    filters.add('[$cur]trim=start=${_sec(analysis.from)}:end=${_sec(analysis.to)},setpts=PTS-STARTPTS,'
-        'fps=${analysis.fps},scale=$w:$h,format=gray[g]');
+    filters.add(
+      '[$cur]trim=start=${_sec(analysis.from)}:end=${_sec(analysis.to)},setpts=PTS-STARTPTS,'
+      'fps=${analysis.fps},scale=$w:$h,format=gray[g]',
+    );
   }
   final head = [...args, '-filter_complex', filters.join(';')];
   if (analysis != null) {
@@ -395,6 +448,7 @@ Future<void> exportProject(
   Map<int, String> textPngs = const {},
   List<({String png, Duration from, Duration to})> subtitles = const [],
   Preset preset = Preset.original,
+  CancelToken? cancel,
 }) async {
   final total = p.duration.inMicroseconds;
   void report(Duration t) => onProgress?.call((t.inMicroseconds / total).clamp(0, 1).toDouble());
@@ -411,6 +465,7 @@ Future<void> exportProject(
       (list) => runFfmpeg(
         preciseArgs(p, info, out, textPngs: textPngs, subtitleList: list, preset: preset),
         onTime: report,
+        cancel: cancel,
       ),
     );
     return;
@@ -423,28 +478,32 @@ Future<void> exportProject(
     for (var i = 0; i < p.clips.length; i++) {
       final c = p.clips[i];
       final seg = '${tmp.path}/seg$i.mp4'; // mp4 segments drift least on concat (measured vs mkv/ts)
-      await runFfmpeg([
-        '-ss',
-        _sec(c.start),
-        '-i',
-        c.path,
-        '-t',
-        _sec(c.length),
-        '-map',
-        '0:v:0',
-        '-map',
-        '0:a:0?',
-        '-c',
-        'copy',
-        '-avoid_negative_ts',
-        'make_zero',
-        seg,
-      ], onTime: (t) => report(done + t));
+      await runFfmpeg(
+        [
+          '-ss',
+          _sec(c.start),
+          '-i',
+          c.path,
+          '-t',
+          _sec(c.length),
+          '-map',
+          '0:v:0',
+          '-map',
+          '0:a:0?',
+          '-c',
+          'copy',
+          '-avoid_negative_ts',
+          'make_zero',
+          seg,
+        ],
+        onTime: (t) => report(done + t),
+        cancel: cancel,
+      );
       done += c.length;
       list.writeln("file '${seg.replaceAll("'", r"'\''")}'");
     }
     final listFile = File('${tmp.path}/list.txt')..writeAsStringSync(list.toString());
-    await runFfmpeg(['-f', 'concat', '-safe', '0', '-i', listFile.path, '-c', 'copy', ..._faststart(out), out]);
+    await runFfmpeg(['-f', 'concat', '-safe', '0', '-i', listFile.path, '-c', 'copy', ..._faststart(out), out], cancel: cancel);
   } finally {
     await tmp.delete(recursive: true);
   }

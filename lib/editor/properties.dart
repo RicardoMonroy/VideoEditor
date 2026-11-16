@@ -1,30 +1,68 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../model/project.dart';
 import 'editor_controller.dart';
+import 'font_picker.dart';
+import 'stickers.dart';
 
-/// Settings of the selected clip, sound or overlay. Empty when nothing is selected.
+/// Icon and name of what's selected, for the inspector header. Null when nothing is.
+(IconData, String)? selectionTitle(EditorController c) {
+  final oi = c.selectedOverlay;
+  if (oi != null) {
+    final o = c.project.overlays[oi];
+    return switch (o.kind) {
+      OverlayKind.text => (Icons.title_rounded, 'Texto'),
+      OverlayKind.sticker => (stickerIcon(o.sticker) ?? Icons.emoji_emotions_rounded, 'Sticker'),
+      OverlayKind.image => (Icons.image_rounded, 'Imagen'),
+      OverlayKind.pixelate => (Icons.blur_on_rounded, 'Pixelado'),
+    };
+  }
+  if (c.selectedSubtitle != null) return (Icons.subtitles_rounded, 'Subtítulo');
+  if (c.selectedAudio != null) return (Icons.graphic_eq_rounded, 'Audio');
+  if (c.selected != null) return (Icons.movie_rounded, 'Clip de video');
+  return null;
+}
+
+/// Inspector: settings of the selected clip, sound, overlay or subtitle, in labelled sections
+/// (label on the left, control on the right). Empty when nothing is selected.
 class Properties extends StatefulWidget {
-  const Properties(
-      {super.key, required this.c, required this.onEditText, required this.onEditSubtitle, required this.onAutoTrack});
+  const Properties({
+    super.key,
+    required this.c,
+    required this.onEditText,
+    required this.onEditSubtitle,
+    required this.onAutoTrack,
+    required this.onPreviewTransition,
+  });
   final EditorController c;
   final void Function(int index) onEditText;
   final void Function(int index) onEditSubtitle;
   final void Function(int index) onAutoTrack;
 
+  /// Renders and plays a short clip around the cut after clip [index] (blends can't play live).
+  final void Function(int index) onPreviewTransition;
+
   @override
   State<Properties> createState() => _PropertiesState();
 }
 
-enum _ClipTab { audio, speed, color, transition }
-
 class _PropertiesState extends State<Properties> {
   EditorController get c => widget.c;
-  void onEditText(int i) => widget.onEditText(i);
-  _ClipTab _tab = _ClipTab.audio;
 
-  static const _textColors = [0xFFFFFFFF, 0xFF000000, 0xFFFFEB3B, 0xFFF44336, 0xFF00E5FF, 0xFF76FF03];
-  static const _backgrounds = [0x00000000, 0x99000000, 0xCCFFFFFF, 0xFFFFEB3B];
+  static const _textColors = [
+    0xFFFFFFFF,
+    0xFF000000,
+    0xFFFFD54F,
+    0xFFFF9800,
+    0xFFF44336,
+    0xFFFF4FA3,
+    0xFF9D8CFF,
+    0xFF2196F3,
+    0xFF00E5FF,
+    0xFF5BF0A0,
+  ];
+  static const _backgrounds = [0x00000000, 0x99000000, 0xF2161A22, 0xF2FFFFFF, 0xFFFFEB3B, 0xFF5A3EA6];
 
   static const _fine = Duration(milliseconds: 10);
   static const _coarse = Duration(milliseconds: 100);
@@ -32,231 +70,595 @@ class _PropertiesState extends State<Properties> {
 
   @override
   Widget build(BuildContext context) {
-    final vi = c.selected, ai = c.selectedAudio, oi = c.selectedOverlay;
-    if (oi != null) return _overlay(oi);
-    final si = c.selectedSubtitle;
-    if (si != null) return _subtitle(si);
-    if (vi != null) {
-      final clip = c.project.clips[vi];
-      return Column(mainAxisSize: MainAxisSize.min, children: [
-        SegmentedButton<_ClipTab>(
-          showSelectedIcon: false,
-          segments: const [
-            ButtonSegment(value: _ClipTab.audio, icon: Icon(Icons.volume_up), label: Text('Audio')),
-            ButtonSegment(value: _ClipTab.speed, icon: Icon(Icons.speed), label: Text('Velocidad')),
-            ButtonSegment(value: _ClipTab.color, icon: Icon(Icons.palette), label: Text('Color')),
-            ButtonSegment(value: _ClipTab.transition, icon: Icon(Icons.gradient), label: Text('Transición')),
-          ],
-          selected: {_tab},
-          onSelectionChanged: (v) => setState(() => _tab = v.single),
+    final oi = c.selectedOverlay, si = c.selectedSubtitle, ai = c.selectedAudio, vi = c.selected;
+    final sections = oi != null
+        ? _overlay(oi)
+        : si != null
+        ? _subtitle(si)
+        : ai != null
+        ? _audio(ai)
+        : vi != null
+        ? _clip(vi)
+        : const <Widget>[];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: sections),
+    );
+  }
+
+  // ---- What each selection shows ----
+
+  List<Widget> _clip(int vi) {
+    final clip = c.project.clips[vi];
+    return [
+      _section('Audio', [
+        _row(
+          'Sonido',
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Switch(value: !clip.muted, onChanged: (v) => c.change((p) => p.clips[vi].muted = !v)),
+          ),
         ),
-        switch (_tab) {
-          _ClipTab.audio => _panel([
-              IconButton(
-                tooltip: clip.muted ? 'Activar sonido' : 'Silenciar audio original',
-                icon: Icon(clip.muted ? Icons.volume_off : Icons.volume_up),
-                onPressed: () => c.change((p) => p.clips[vi].muted = !p.clips[vi].muted),
-              ),
-              _volume(clip.volume, (v) => c.project.clips[vi].volume = v, enabled: !clip.muted),
-              _nudge('Desfase audio', clip.audioOffset, (d) => c.change((p) => p.clips[vi].audioOffset += d), signed: true),
-            ]),
-          _ClipTab.speed => _panel([
-              _choices<double>(speeds, clip.speed, (v) => '${v}x', (v) => c.change((p) => p.clips[vi].speed = v)),
-              FilledButton.tonalIcon(
-                onPressed: () => c.change((p) => p.clips[vi].rotation = (p.clips[vi].rotation + 1) % 4),
-                icon: const Icon(Icons.rotate_right),
-                label: Text('Rotar (${clip.rotation * 90}°)'),
-              ),
-            ]),
-          _ClipTab.color => _panel([
-              _slider('Brillo', clip.brightness, -0.5, 0.5, (v) => clip.brightness = v),
-              _slider('Contraste', clip.contrast, 0.5, 2, (v) => clip.contrast = v),
-              _slider('Saturación', clip.saturation, 0, 2, (v) => clip.saturation = v),
+        _row('Volumen', _percent(clip.volume, maxVolume, (v) => c.project.clips[vi].volume = v, enabled: !clip.muted)),
+        _row('Desfase', _nudge(clip.audioOffset, (d) => c.change((p) => p.clips[vi].audioOffset += d), signed: true)),
+      ]),
+      _section('Velocidad y orientación', [
+        _row('Velocidad', _choices<double>(speeds, clip.speed, (v) => '${v}x', (v) => c.change((p) => p.clips[vi].speed = v))),
+        _row(
+          'Rotación',
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: () => c.change((p) => p.clips[vi].rotation = (p.clips[vi].rotation + 1) % 4),
+              icon: const Icon(Icons.rotate_right_rounded),
+              label: Text('${clip.rotation * 90}°'),
+            ),
+          ),
+        ),
+      ]),
+      _section('Color', [
+        _row('Brillo', _slider(clip.brightness, -0.5, 0.5, (v) => clip.brightness = v, (v) => v.toStringAsFixed(2))),
+        _row('Contraste', _slider(clip.contrast, 0.5, 2, (v) => clip.contrast = v, (v) => v.toStringAsFixed(2))),
+        _row('Saturación', _slider(clip.saturation, 0, 2, (v) => clip.saturation = v, (v) => v.toStringAsFixed(2))),
+        _row(
+          '',
+          Wrap(
+            spacing: 8,
+            children: [
               TextButton(onPressed: () => c.change((p) => p.clips[vi].saturation = 0), child: const Text('Blanco y negro')),
               TextButton(
-                onPressed: () => c.change((p) => p.clips[vi]
-                  ..brightness = 0
-                  ..contrast = 1
-                  ..saturation = 1),
+                onPressed: clip.hasColor
+                    ? () => c.change(
+                        (p) => p.clips[vi]
+                          ..brightness = 0
+                          ..contrast = 1
+                          ..saturation = 1,
+                      )
+                    : null,
                 child: const Text('Restablecer'),
               ),
-            ]),
-          _ClipTab.transition => _panel([
-              Text(vi == c.project.clips.length - 1 ? 'Al final del video:' : 'Hacia el siguiente clip:'),
-              _choices<Transition>(Transition.values, clip.transition,
-                  (v) => switch (v) { Transition.none => 'Corte', Transition.black => 'Fundido negro', Transition.white => 'Fundido blanco' },
-                  (v) => c.change((p) => p.clips[vi].transition = v)),
-              if (clip.transition != Transition.none)
-                _choices<Duration>(const [Duration(milliseconds: 500), Duration(seconds: 1), Duration(seconds: 2)], clip.transitionLength,
-                    (v) => '${v.inMilliseconds / 1000} s', (v) => c.change((p) => p.clips[vi].transitionLength = v)),
-            ]),
-        },
-      ]);
-    }
-    if (ai != null) {
-      final a = c.project.audio[ai];
-      final maxFade = a.length * 0.5;
-      Duration fade(Duration v) => v < Duration.zero ? Duration.zero : (v > maxFade ? maxFade : v);
-      return _panel([
-        const Icon(Icons.music_note),
-        _volume(a.volume, (v) => c.project.audio[ai].volume = v),
-        _nudge('Posición', a.at, (d) => c.change((p) => p.moveAudio(ai, p.audio[ai].at + d))),
-        _stepper('Fade in', a.fadeIn, (d) => c.change((p) => p.audio[ai].fadeIn = fade(p.audio[ai].fadeIn + d))),
-        _stepper('Fade out', a.fadeOut, (d) => c.change((p) => p.audio[ai].fadeOut = fade(p.audio[ai].fadeOut + d))),
-      ]);
-    }
-    return const SizedBox.shrink();
+            ],
+          ),
+        ),
+      ]),
+      _section(vi == c.project.clips.length - 1 ? 'Transición al final' : 'Transición al siguiente clip', [
+        _row(
+          'Tipo',
+          _choices<Transition>(
+            // Blends need a next clip; the last clip can only dip out.
+            vi == c.project.clips.length - 1 ? Transition.values.where((t) => !t.isCross).toList() : Transition.values,
+            clip.transition,
+            (v) => switch (v) {
+              Transition.none => 'Corte',
+              Transition.dissolve => 'Disolver',
+              Transition.slide => 'Deslizar',
+              Transition.wipe => 'Barrido',
+              Transition.black => 'A negro',
+              Transition.white => 'A blanco',
+            },
+            (v) => c.change((p) => p.clips[vi].transition = v),
+          ),
+        ),
+        if (clip.transition.isCross)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => widget.onPreviewTransition(vi),
+              icon: const Icon(Icons.play_circle_outline_rounded),
+              label: const Text('Ver transición'),
+            ),
+          ),
+        if (clip.transition != Transition.none)
+          _row(
+            'Duración',
+            _choices<Duration>(
+              const [Duration(milliseconds: 500), Duration(seconds: 1), Duration(seconds: 2)],
+              clip.transitionLength,
+              (v) => '${v.inMilliseconds / 1000} s',
+              (v) => c.change((p) => p.clips[vi].transitionLength = v),
+            ),
+          ),
+      ]),
+    ];
   }
 
-  Widget _subtitle(int i) {
+  List<Widget> _audio(int ai) {
+    final a = c.project.audio[ai];
+    final maxFade = a.length * 0.5;
+    Duration fade(Duration v) => v < Duration.zero ? Duration.zero : (v > maxFade ? maxFade : v);
+    return [
+      _section('Sonido', [
+        _row('Volumen', _percent(a.volume, maxVolume, (v) => c.project.audio[ai].volume = v)),
+        _row('Posición', _nudge(a.at, (d) => c.change((p) => p.moveAudio(ai, p.audio[ai].at + d)))),
+      ]),
+      _section('Fundidos', [
+        _row('Entrada', _stepper(a.fadeIn, (d) => c.change((p) => p.audio[ai].fadeIn = fade(p.audio[ai].fadeIn + d)))),
+        _row('Salida', _stepper(a.fadeOut, (d) => c.change((p) => p.audio[ai].fadeOut = fade(p.audio[ai].fadeOut + d)))),
+      ]),
+    ];
+  }
+
+  List<Widget> _subtitle(int i) {
     final p = c.project;
-    return _panel([
-      FilledButton.tonalIcon(onPressed: () => widget.onEditSubtitle(i), icon: const Icon(Icons.edit), label: const Text('Editar')),
-      TextButton.icon(
-        onPressed: () => c.subtitleEdgeHere(i, start: true),
-        icon: const Icon(Icons.first_page),
-        label: const Text('Inicio aquí'),
-      ),
-      TextButton.icon(onPressed: () => c.subtitleEdgeHere(i, start: false), icon: const Icon(Icons.last_page), label: const Text('Fin aquí')),
-      // Style is shared by every subtitle.
-      _slider('Tamaño (todos)', p.subFontSize, 0.03, 0.1, (v) => p.subFontSize = v),
-      _slider('Altura (todos)', p.subBottom, 0.2, 1, (v) => p.subBottom = v),
-      _swatches(_textColors, p.subColor, (v) => c.change((p) => p.subColor = v)),
-      _swatches(_backgrounds, p.subBackground, (v) => c.change((p) => p.subBackground = v), label: 'Fondo'),
-    ]);
+    return [
+      _section('Subtítulo', [
+        FilledButton.tonalIcon(
+          onPressed: () => widget.onEditSubtitle(i),
+          icon: const Icon(Icons.edit_rounded),
+          label: const Text('Editar texto'),
+        ),
+        _row(
+          'Tiempo',
+          Wrap(
+            spacing: 4,
+            children: [
+              TextButton.icon(
+                onPressed: () => c.subtitleEdgeHere(i, start: true),
+                icon: const Icon(Icons.first_page_rounded),
+                label: const Text('Inicio aquí'),
+              ),
+              TextButton.icon(
+                onPressed: () => c.subtitleEdgeHere(i, start: false),
+                icon: const Icon(Icons.last_page_rounded),
+                label: const Text('Fin aquí'),
+              ),
+            ],
+          ),
+        ),
+      ]),
+      _section('Estilo de todos los subtítulos', [
+        _row('Fuente', _fontButton(p.subFontFamily, (f) => c.change((p) => p.subFontFamily = f))),
+        _row('Tamaño', _slider(p.subFontSize, 0.03, 0.1, (v) => p.subFontSize = v, (v) => '${(v * 1000).round()}')),
+        _row('Altura', _slider(p.subBottom, 0.2, 1, (v) => p.subBottom = v, (v) => '${(v * 100).round()} %')),
+        _row('Color', _swatches(_textColors, p.subColor, (v) => c.change((p) => p.subColor = v))),
+        _row('Fondo', _swatches(_backgrounds, p.subBackground, (v) => c.change((p) => p.subBackground = v))),
+      ]),
+    ];
   }
 
-  Widget _overlay(int i) {
+  List<Widget> _overlay(int i) {
     final o = c.project.overlays[i];
     final k = o.keyAt(c.position);
-    return _panel([
+    void restyle(void Function() f) => c.change((_) {
+      f();
+      c.refitText(i);
+    });
+    return [
       if (o.kind == OverlayKind.text) ...[
-        FilledButton.tonalIcon(onPressed: () => onEditText(i), icon: const Icon(Icons.edit), label: const Text('Editar texto')),
-        _slider('Tamaño', o.fontSize, 0.02, 0.2, (v) {
-          o.fontSize = v;
-          c.refitText(i);
-        }),
-        _swatches(_textColors, o.color, (v) => c.change((p) => p.overlays[i].color = v)),
-        _swatches(_backgrounds, o.background, (v) => c.change((p) => p.overlays[i].background = v), label: 'Fondo'),
-      ],
-      if (o.kind == OverlayKind.pixelate) _slider('Bloque', o.block, 0.01, 0.1, (v) => o.block = v),
-      if (o.kind != OverlayKind.pixelate)
-        Row(mainAxisSize: MainAxisSize.min, children: [
-          const Text('Aparecer/desvanecer '),
-          _choices<Duration>(const [Duration.zero, Duration(milliseconds: 300), Duration(milliseconds: 700)], o.fade,
-              (v) => v == Duration.zero ? 'No' : '${v.inMilliseconds / 1000} s', (v) => c.change((p) => p.overlays[i].fade = v)),
-        ]),
-      Tooltip(
-        message: 'Coloca el cuadro sobre el objeto y sigue su movimiento solo',
-        child: FilledButton.tonalIcon(
-          onPressed: () => widget.onAutoTrack(i),
-          icon: const Icon(Icons.track_changes),
-          label: const Text('Seguir automáticamente'),
-        ),
-      ),
-      Row(mainAxisSize: MainAxisSize.min, children: [
-        Switch(value: o.animated, onChanged: (v) => c.change((p) => p.overlays[i].animated = v)),
-        const Text('Seguir movimiento'),
-      ]),
-      if (o.animated)
-        Text(k >= 0 ? 'Keyframe aquí (${o.keys.length} en total)' : 'Mueve el cuadro para añadir keyframe (${o.keys.length})'),
-      if (o.animated && k >= 0 && o.keys.length > 1)
-        TextButton.icon(onPressed: () => c.removeKeyframeHere(i), icon: const Icon(Icons.close), label: const Text('Quitar keyframe')),
-    ]);
-  }
-
-  Widget _choices<T>(List<T> values, T current, String Function(T) label, void Function(T) pick) => Wrap(
-        spacing: 4,
-        children: [
-          for (final v in values) ChoiceChip(label: Text(label(v)), selected: v == current, onSelected: (_) => pick(v)),
-        ],
-      );
-
-  Widget _slider(String label, double value, double min, double max, void Function(double) set) => SizedBox(
-        width: 260,
-        child: Row(children: [
-          Text('$label '),
-          Expanded(
-            child: Slider(
-              value: value.clamp(min, max),
-              min: min,
-              max: max,
-              onChangeStart: (_) => c.beginTrim(),
-              onChanged: (v) => c.live((_) => set(v)),
-              onChangeEnd: (_) => c.endTrim(),
+        _section('Texto', [
+          FilledButton.tonalIcon(
+            onPressed: () => widget.onEditText(i),
+            icon: const Icon(Icons.edit_rounded),
+            label: const Text('Editar texto'),
+          ),
+          _row('Fuente', _fontButton(o.fontFamily, (f) => restyle(() => o.fontFamily = f))),
+          _row(
+            'Tamaño',
+            _slider(o.fontSize, 0.02, 0.2, (v) {
+              o.fontSize = v;
+              c.refitText(i);
+            }, (v) => '${(v * 1000).round()}'),
+          ),
+          _row(
+            'Estilo',
+            Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              children: [
+                _toggle(
+                  'B',
+                  o.bold,
+                  (v) => restyle(() => o.bold = v),
+                  style: const TextStyle(fontWeight: FontWeight.w900),
+                  tip: 'Negrita',
+                ),
+                _toggle(
+                  'I',
+                  o.italic,
+                  (v) => restyle(() => o.italic = v),
+                  style: const TextStyle(fontStyle: FontStyle.italic),
+                  tip: 'Cursiva',
+                ),
+                _toggle('Contorno', o.outline, (v) => c.change((_) => o.outline = v)),
+              ],
             ),
           ),
         ]),
-      );
-
-  Widget _swatches(List<int> colors, int current, void Function(int) pick, {String? label}) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (label != null) Text('$label '),
-          for (final col in colors)
-            GestureDetector(
-              onTap: () => pick(col),
-              child: Container(
-                width: 24,
-                height: 24,
-                margin: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: Color(col),
-                  shape: BoxShape.circle,
-                  border: Border.all(color: col == current ? Colors.blueAccent : Colors.grey, width: col == current ? 3 : 1),
+        _section('Color', [
+          _row('Letras', _swatches(_textColors, o.color, (v) => c.change((p) => p.overlays[i].color = v))),
+          _row('Fondo', _swatches(_backgrounds, o.background, (v) => restyle(() => o.background = v))),
+        ]),
+        _section('Tarjeta', [
+          _row(
+            'Alinear',
+            Wrap(
+              spacing: 4,
+              children: [
+                _toggle('Izquierda', o.alignLeft, (_) => restyle(() => o.alignLeft = true)),
+                _toggle('Centro', !o.alignLeft, (_) => restyle(() => o.alignLeft = false)),
+              ],
+            ),
+          ),
+          _row('Esquinas', _slider(o.radius, 0, 0.06, (v) => o.radius = v, (v) => '${(v * 1000).round()}')),
+          _row(
+            'Sombra',
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Switch(value: o.shadow, onChanged: (v) => restyle(() => o.shadow = v)),
+            ),
+          ),
+          _row(
+            'Ícono',
+            Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final key = await _pickSticker();
+                    if (key == null) return;
+                    restyle(() => o
+                      ..iconSticker = key
+                      ..iconPath = null);
+                  },
+                  icon: Icon(stickerIcon(o.iconSticker) ?? Icons.emoji_emotions_rounded, size: 18),
+                  label: const Text('Sticker'),
                 ),
-                // Transparent swatch = "none".
-                child: col >>> 24 == 0 ? const Icon(Icons.block, size: 16, color: Colors.grey) : null,
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final path = (await FilePicker.pickFile(type: FileType.image))?.path;
+                    if (path == null) return;
+                    restyle(() => o
+                      ..iconPath = path
+                      ..iconSticker = null);
+                  },
+                  icon: const Icon(Icons.image_rounded, size: 18),
+                  label: const Text('Imagen'),
+                ),
+                if (o.hasIcon)
+                  IconButton(
+                    tooltip: 'Quitar ícono',
+                    icon: const Icon(Icons.close_rounded),
+                    onPressed: () => restyle(
+                      () => o
+                        ..iconSticker = null
+                        ..iconPath = null,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (o.hasIcon) ...[
+            _row('Tamaño', _slider(o.iconScale, 0.5, 3, (v) {
+              o.iconScale = v;
+              c.refitText(i);
+            }, (v) => '${(v * 100).round()} %')),
+            _row(
+              'Posición',
+              _choices<IconPos>(IconPos.values, o.iconPos,
+                  (v) => switch (v) { IconPos.left => 'Izquierda', IconPos.right => 'Derecha', IconPos.top => 'Arriba' },
+                  (v) => restyle(() => o.iconPos = v)),
+            ),
+          ],
+        ]),
+      ],
+      if (o.kind == OverlayKind.sticker)
+        _section('Sticker', [
+          _row(
+            'Forma',
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed: () => _changeSticker(i),
+                icon: Icon(stickerIcon(o.sticker) ?? Icons.emoji_emotions_rounded),
+                label: Text(stickerDef(o.sticker)?.label ?? 'Cambiar'),
               ),
             ),
-        ],
-      );
-
-  Widget _panel(List<Widget> children) => Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        child: Wrap(
-          alignment: WrapAlignment.center,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 12,
-          children: children,
-        ),
-      );
-
-  Widget _volume(double value, void Function(double) set, {bool enabled = true}) => SizedBox(
-        width: 230,
-        child: Row(children: [
-          Expanded(
-            child: Slider(
-              value: value,
-              max: maxVolume,
-              divisions: (maxVolume * 20).round(), // 5 % steps
-              label: '${(value * 100).round()} %',
-              onChangeStart: enabled ? (_) => c.beginTrim() : null,
-              onChanged: enabled ? (v) => c.live((_) => set(v)) : null,
-              onChangeEnd: enabled ? (_) => c.endTrim() : null,
+          ),
+          _row('Color', _swatches(_textColors, o.color, (v) => c.change((p) => p.overlays[i].color = v))),
+          _row(
+            'Borde',
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Switch(value: o.outline, onChanged: (v) => c.change((_) => o.outline = v)),
             ),
           ),
-          SizedBox(width: 44, child: Text('${(value * 100).round()} %')),
         ]),
-      );
-
-  Widget _nudge(String label, Duration value, void Function(Duration) by, {bool signed = false}) {
-    final ms = value.inMilliseconds;
-    final text = '${signed && ms > 0 ? '+' : ''}${(ms / 1000).toStringAsFixed(3)} s';
-    return Row(mainAxisSize: MainAxisSize.min, children: [
-      Text('$label '),
-      IconButton(tooltip: '-100 ms', icon: const Icon(Icons.keyboard_double_arrow_left), onPressed: () => by(-_coarse)),
-      IconButton(tooltip: '-10 ms', icon: const Icon(Icons.chevron_left), onPressed: () => by(-_fine)),
-      Text(text, style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()])),
-      IconButton(tooltip: '+10 ms', icon: const Icon(Icons.chevron_right), onPressed: () => by(_fine)),
-      IconButton(tooltip: '+100 ms', icon: const Icon(Icons.keyboard_double_arrow_right), onPressed: () => by(_coarse)),
-    ]);
+      if (o.kind == OverlayKind.pixelate)
+        _section('Pixelado', [_row('Bloque', _slider(o.block, 0.01, 0.1, (v) => o.block = v, (v) => '${(v * 100).round()}'))]),
+      if (o.kind != OverlayKind.pixelate) ...[
+        _section('Transformar', [
+          _row(
+            'Giro',
+            Row(
+              children: [
+                Expanded(child: _slider(o.angle, -180, 180, (v) => c.rotateOverlay(i, v), (v) => '${v.round()}°')),
+                IconButton(
+                  tooltip: 'Sin giro',
+                  icon: const Icon(Icons.restart_alt_rounded),
+                  onPressed: o.angle == 0 ? null : () => c.change((p) => p.overlays[i].angle = 0),
+                ),
+              ],
+            ),
+          ),
+        ]),
+        _section('Animación', [
+          // Entrance and exit share one style; "Ninguna" means no fade at all.
+          _row(
+            'Entrada',
+            _choices<OverlayAnim?>(
+              const [null, ...OverlayAnim.values],
+              o.fade == Duration.zero ? null : o.anim,
+              (v) => switch (v) {
+                null => 'Ninguna',
+                OverlayAnim.fade => 'Aparecer',
+                OverlayAnim.slideUp => 'Subir',
+                OverlayAnim.slideLeft => 'Desde la izquierda',
+                OverlayAnim.zoom => 'Zoom suave',
+              },
+              (v) => c.change((p) {
+                final x = p.overlays[i];
+                if (v == null) {
+                  x.fade = Duration.zero;
+                  return;
+                }
+                x.anim = v;
+                if (x.fade == Duration.zero) x.fade = const Duration(milliseconds: 500);
+              }),
+            ),
+          ),
+          if (o.fade > Duration.zero)
+            _row(
+              'Duración',
+              _choices<Duration>(
+                const [Duration(milliseconds: 300), Duration(milliseconds: 500), Duration(milliseconds: 800)],
+                o.fade,
+                (v) => '${v.inMilliseconds / 1000} s',
+                (v) => c.change((p) => p.overlays[i].fade = v),
+              ),
+            ),
+        ]),
+      ],
+      _section('Movimiento', [
+        Tooltip(
+          message: 'Coloca el cuadro sobre el objeto y sigue su movimiento solo',
+          child: FilledButton.tonalIcon(
+            onPressed: () => widget.onAutoTrack(i),
+            icon: const Icon(Icons.track_changes_rounded),
+            label: const Text('Seguir automáticamente'),
+          ),
+        ),
+        _row(
+          'Keyframes',
+          Row(
+            children: [
+              Switch(value: o.animated, onChanged: (v) => c.change((p) => p.overlays[i].animated = v)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  !o.animated ? 'Apagado' : (k >= 0 ? 'Keyframe aquí · ${o.keys.length}' : 'Mueve el cuadro · ${o.keys.length}'),
+                  style: _muted,
+                ),
+              ),
+              if (o.animated && k >= 0 && o.keys.length > 1)
+                IconButton(
+                  tooltip: 'Quitar keyframe',
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () => c.removeKeyframeHere(i),
+                ),
+            ],
+          ),
+        ),
+      ]),
+    ];
   }
 
-  Widget _stepper(String label, Duration value, void Function(Duration) by) => Row(mainAxisSize: MainAxisSize.min, children: [
-        Text('$label '),
-        IconButton(icon: const Icon(Icons.remove), onPressed: () => by(-_fadeStep)),
-        Text('${(value.inMilliseconds / 1000).toStringAsFixed(1)} s'),
-        IconButton(icon: const Icon(Icons.add), onPressed: () => by(_fadeStep)),
-      ]);
+  // ---- Layout pieces ----
+
+  TextStyle get _muted => TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant);
+
+  Widget _section(String title, List<Widget> rows) => Padding(
+    padding: const EdgeInsets.only(top: 14),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          title.toUpperCase(),
+          style: TextStyle(
+            fontSize: 11,
+            letterSpacing: 1.1,
+            fontWeight: FontWeight.w700,
+            color: Theme.of(context).colorScheme.primary,
+          ),
+        ),
+        const SizedBox(height: 6),
+        for (final r in rows) Padding(padding: const EdgeInsets.symmetric(vertical: 3), child: r),
+      ],
+    ),
+  );
+
+  Widget _row(String label, Widget control) => Row(
+    children: [
+      SizedBox(width: 84, child: Text(label, style: _muted)),
+      Expanded(child: control),
+    ],
+  );
+
+  Widget _toggle(String label, bool on, ValueChanged<bool> set, {TextStyle? style, String? tip}) => Tooltip(
+    message: tip ?? label,
+    child: FilterChip(
+      label: Text(label, style: style),
+      selected: on,
+      showCheckmark: false,
+      onSelected: set,
+      visualDensity: VisualDensity.compact,
+    ),
+  );
+
+  Widget _fontButton(String? family, void Function(String? family) set) => Align(
+    alignment: Alignment.centerLeft,
+    child: OutlinedButton.icon(
+      onPressed: () async {
+        final f = await pickFont(context, family);
+        if (f != null) set(f.isEmpty ? null : f);
+      },
+      icon: const Icon(Icons.font_download_rounded),
+      label: Text(
+        family ?? 'Predeterminada',
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontFamily: family),
+      ),
+    ),
+  );
+
+  Future<void> _changeSticker(int i) async {
+    final key = await _pickSticker();
+    if (key != null) c.change((p) => p.overlays[i].sticker = key);
+  }
+
+  Future<String?> _pickSticker() => showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    builder: (context) => SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: StickerGallery(onPick: (k) => Navigator.pop(context, k)),
+      ),
+    ),
+  );
+
+  Widget _choices<T>(List<T> values, T current, String Function(T) label, void Function(T) pick) => Wrap(
+    spacing: 4,
+    runSpacing: 4,
+    children: [
+      for (final v in values)
+        ChoiceChip(
+          label: Text(label(v)),
+          selected: v == current,
+          showCheckmark: false,
+          visualDensity: VisualDensity.compact,
+          onSelected: (_) => pick(v),
+        ),
+    ],
+  );
+
+  /// Live slider: one undo step per drag. [show] formats the value shown on the right.
+  Widget _slider(
+    double value,
+    double min,
+    double max,
+    void Function(double) set,
+    String Function(double) show, {
+    bool enabled = true,
+  }) => Row(
+    children: [
+      Expanded(
+        child: SliderTheme(
+          data: SliderTheme.of(context).copyWith(trackHeight: 3, overlayShape: SliderComponentShape.noOverlay),
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            onChangeStart: enabled ? (_) => c.beginTrim() : null,
+            onChanged: enabled ? (v) => c.live((_) => set(v)) : null,
+            onChangeEnd: enabled ? (_) => c.endTrim() : null,
+          ),
+        ),
+      ),
+      SizedBox(
+        width: 44,
+        child: Text(
+          show(value),
+          textAlign: TextAlign.right,
+          style: const TextStyle(fontSize: 12, fontFeatures: [FontFeature.tabularFigures()]),
+        ),
+      ),
+    ],
+  );
+
+  Widget _percent(double value, double max, void Function(double) set, {bool enabled = true}) =>
+      _slider(value, 0, max, set, (v) => '${(v * 100).round()} %', enabled: enabled);
+
+  Widget _swatches(List<int> colors, int current, void Function(int) pick) {
+    final sel = Theme.of(context).colorScheme.primary;
+    return Wrap(
+      spacing: 4,
+      runSpacing: 4,
+      children: [
+        for (final col in colors)
+          GestureDetector(
+            onTap: () => pick(col),
+            child: Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: Color(col),
+                shape: BoxShape.circle,
+                border: Border.all(color: col == current ? sel : Colors.white24, width: col == current ? 3 : 1),
+              ),
+              // Transparent swatch = "none".
+              child: col >>> 24 == 0 ? const Icon(Icons.block_rounded, size: 14, color: Colors.grey) : null,
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _nudge(Duration value, void Function(Duration) by, {bool signed = false}) {
+    final ms = value.inMilliseconds;
+    final text = '${signed && ms > 0 ? '+' : ''}${(ms / 1000).toStringAsFixed(3)} s';
+    Widget b(IconData icon, String tip, Duration d) =>
+        IconButton(tooltip: tip, icon: Icon(icon, size: 18), visualDensity: VisualDensity.compact, onPressed: () => by(d));
+    return Row(
+      children: [
+        b(Icons.keyboard_double_arrow_left_rounded, '-100 ms', -_coarse),
+        b(Icons.chevron_left_rounded, '-10 ms', -_fine),
+        Expanded(
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+          ),
+        ),
+        b(Icons.chevron_right_rounded, '+10 ms', _fine),
+        b(Icons.keyboard_double_arrow_right_rounded, '+100 ms', _coarse),
+      ],
+    );
+  }
+
+  Widget _stepper(Duration value, void Function(Duration) by) => Row(
+    children: [
+      IconButton(
+        icon: const Icon(Icons.remove_rounded, size: 18),
+        visualDensity: VisualDensity.compact,
+        onPressed: () => by(-_fadeStep),
+      ),
+      Expanded(child: Text('${(value.inMilliseconds / 1000).toStringAsFixed(1)} s', textAlign: TextAlign.center)),
+      IconButton(
+        icon: const Icon(Icons.add_rounded, size: 18),
+        visualDensity: VisualDensity.compact,
+        onPressed: () => by(_fadeStep),
+      ),
+    ],
+  );
 }

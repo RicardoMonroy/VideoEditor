@@ -20,8 +20,23 @@ double _d(Object? v, double def) => (v as num?)?.toDouble() ?? def;
 const speeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0];
 
 /// Transition into the next clip (or out of the video, for the last clip).
-/// Dips to a colour, so clips never overlap and the timeline keeps its length.
-enum Transition { none, black, white }
+/// Dips ([black], [white]) fade through a colour; cross transitions ([dissolve], [slide], [wipe]) blend the two clips.
+/// Both are centred on the cut and borrow a few extra source frames ("handles") from each side,
+/// so the timeline keeps its length and nothing after the cut moves.
+enum Transition {
+  none,
+  black,
+  white,
+  dissolve,
+  slide,
+  wipe;
+
+  bool get isDip => this == black || this == white;
+  bool get isCross => this == dissolve || this == slide || this == wipe;
+
+  /// FFmpeg xfade name for cross transitions.
+  String get xfade => switch (this) { dissolve => 'fade', slide => 'slideleft', wipe => 'smoothleft', _ => '' };
+}
 
 /// A segment [start, end) of a source file placed on the main video track.
 class Clip {
@@ -215,21 +230,67 @@ class AudioClip {
       );
 }
 
+enum MediaKind { video, audio, image }
+
+/// A file imported into the project's media panel; it reaches the timeline only when the user adds it.
+class MediaItem {
+  MediaItem({required this.path, required this.kind, this.duration = Duration.zero, this.width = 0, this.height = 0, this.created});
+
+  final String path;
+  final MediaKind kind;
+  final Duration duration;
+  final int width, height;
+
+  /// Recording time from the file's metadata, used to order action-cam chunks.
+  final DateTime? created;
+
+  String get name => path.split(RegExp(r'[/\\]')).last;
+
+  Map<String, dynamic> toJson() => {
+        'path': path,
+        'kind': kind.name,
+        'durationUs': duration.inMicroseconds,
+        'width': width,
+        'height': height,
+        if (created != null) 'created': created!.toIso8601String(),
+      };
+
+  factory MediaItem.fromJson(Map<String, dynamic> j) => MediaItem(
+        path: j['path'] as String,
+        kind: MediaKind.values.asNameMap()[j['kind']] ?? MediaKind.video,
+        duration: _us(j['durationUs']),
+        width: j['width'] as int? ?? 0,
+        height: j['height'] as int? ?? 0,
+        created: DateTime.tryParse(j['created'] as String? ?? ''),
+      );
+}
+
 /// Where a sequence time falls: clip [index] at source time [source].
 typedef ClipPos = ({int index, Duration source});
 
 /// Editable project, saved as `.vproj` JSON. Media is referenced by path, never copied.
 /// The main track is magnetic: clips play back to back with no gaps.
 class Project {
-  Project({List<Clip>? clips, List<AudioClip>? audio, List<OverlayItem>? overlays, List<Subtitle>? subtitles})
-      : clips = clips ?? [],
+  Project({List<Clip>? clips, List<AudioClip>? audio, List<OverlayItem>? overlays, List<Subtitle>? subtitles, List<MediaItem>? media})
+      : media = media ?? [],
+        clips = clips ?? [],
         audio = audio ?? [],
         overlays = overlays ?? [],
         subtitles = subtitles ?? [];
 
-  static const version = 5;
+  static const version = 6;
+
+  /// The media panel: everything imported, whether or not it is on the timeline.
+  final List<MediaItem> media;
 
   final List<Subtitle> subtitles;
+
+  /// User-given name; null shows [displayName]'s fallback.
+  String? name;
+
+  /// Name for lists: the given one, else the first clip's file name.
+  String get displayName =>
+      name ?? (clips.isEmpty ? 'Proyecto sin título' : clips.first.path.split(RegExp(r'[/\\]')).last.replaceFirst(RegExp(r'\.[^.]*$'), ''));
 
   /// Subtitle style shared by all lines: font size (fraction of output height),
   /// colours, and the bottom edge of the box (fraction of height from the top).
@@ -237,6 +298,7 @@ class Project {
   int subColor = 0xFFFFFFFF;
   int subBackground = 0x99000000;
   double subBottom = 0.94;
+  String? subFontFamily;
 
   /// A drawable text box for [s] with the subtitle style, full width, sitting on [subBottom].
   /// [fit] measures the wrapped text height (normalized) for a box of the given width.
@@ -251,6 +313,7 @@ class Project {
       text: s.text,
       fontSize: subFontSize,
       color: subColor,
+      fontFamily: subFontFamily,
       background: subBackground,
     );
     o.h = fit(o).clamp(0.02, subBottom);
@@ -362,7 +425,7 @@ class Project {
     var end = Duration.zero;
     for (final c in clips) {
       end += c.length;
-      if (c.transition == Transition.none) continue;
+      if (!c.transition.isDip) continue;
       final half = c.transitionLength.inMicroseconds / 2;
       final d = (t - end).inMicroseconds.abs();
       if (d < half) return (amount: 1 - d / half, kind: c.transition);
@@ -402,11 +465,13 @@ class Project {
 
   Map<String, dynamic> toJson() => {
         'version': version,
+        if (name != null) 'name': name,
         'clips': clips.map((c) => c.toJson()).toList(),
         'audio': audio.map((a) => a.toJson()).toList(),
         'overlays': overlays.map((o) => o.toJson()).toList(),
         'subtitles': subtitles.map((s) => s.toJson()).toList(),
-        'subStyle': {'fontSize': subFontSize, 'color': subColor, 'background': subBackground, 'bottom': subBottom},
+        'media': media.map((m) => m.toJson()).toList(),
+        'subStyle': {'fontSize': subFontSize, 'color': subColor, 'background': subBackground, 'bottom': subBottom, if (subFontFamily != null) 'fontFamily': subFontFamily},
       };
 
   factory Project.fromJson(Map<String, dynamic> j) {
@@ -419,14 +484,30 @@ class Project {
       audio: ((j['audio'] as List?) ?? []).map((a) => AudioClip.fromJson(a as Map<String, dynamic>)).toList(),
       overlays: ((j['overlays'] as List?) ?? []).map((o) => OverlayItem.fromJson(o as Map<String, dynamic>)).toList(),
       subtitles: ((j['subtitles'] as List?) ?? []).map((s) => Subtitle.fromJson(s as Map<String, dynamic>)).toList(),
+      media: ((j['media'] as List?) ?? []).map((m) => MediaItem.fromJson(m as Map<String, dynamic>)).toList(),
     );
+    // Projects from before the media panel: list what the timeline already uses.
+    if (j['media'] == null) {
+      final seen = <String>{};
+      for (final c in p.clips) {
+        if (seen.add(c.path)) p.media.add(MediaItem(path: c.path, kind: MediaKind.video, duration: c.sourceDuration, width: c.width, height: c.height));
+      }
+      for (final a in p.audio) {
+        if (seen.add(a.path)) p.media.add(MediaItem(path: a.path, kind: MediaKind.audio, duration: a.sourceDuration));
+      }
+      for (final o in p.overlays) {
+        if (o.path != null && seen.add(o.path!)) p.media.add(MediaItem(path: o.path!, kind: MediaKind.image));
+      }
+    }
+    p.name = j['name'] as String?;
     final st = j['subStyle'] as Map<String, dynamic>?;
     if (st != null) {
       p
         ..subFontSize = _d(st['fontSize'], 0.05)
         ..subColor = st['color'] as int? ?? 0xFFFFFFFF
         ..subBackground = st['background'] as int? ?? 0x99000000
-        ..subBottom = _d(st['bottom'], 0.94);
+        ..subBottom = _d(st['bottom'], 0.94)
+        ..subFontFamily = st['fontFamily'] as String?;
     }
     return p;
   }
@@ -434,4 +515,11 @@ class Project {
   String encode() => const JsonEncoder.withIndent('  ').convert(toJson());
 
   static Project decode(String text) => Project.fromJson(jsonDecode(text) as Map<String, dynamic>);
+}
+
+/// Import order: by recording time when both files have one, else by file name
+/// (action cams number their chunks, e.g. GX010123, GX020123).
+int compareImports(String pathA, DateTime? a, String pathB, DateTime? b) {
+  if (a != null && b != null && a != b) return a.compareTo(b);
+  return pathA.split(RegExp(r'[/\\]')).last.toLowerCase().compareTo(pathB.split(RegExp(r'[/\\]')).last.toLowerCase());
 }

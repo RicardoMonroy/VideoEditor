@@ -2,11 +2,16 @@ import 'dart:io';
 
 import 'dart:ui' as ui;
 
+import 'package:flutter/painting.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:colibri/editor/stickers.dart';
 import 'package:colibri/editor/text_paint.dart';
+import 'package:colibri/services/fonts.dart';
 import 'package:colibri/model/project.dart';
 import 'package:colibri/services/atomic_write.dart';
 import 'package:colibri/services/export.dart';
+import 'package:colibri/services/library.dart';
 import 'package:colibri/services/ffmpeg.dart';
 import 'package:colibri/services/tracker.dart';
 import 'package:colibri/services/waveform.dart';
@@ -164,6 +169,132 @@ void main() {
       "file 'blank.png'", 'duration 2.000000',
       "file 'blank.png'",
     ]);
+  });
+
+  test('overlay entry animations ease out over the fade', () {
+    final o = OverlayItem(kind: OverlayKind.text, from: s(1), to: s(3), w: 0.2, h: 0.1, keys: [Keyframe(s(1), 0, 0)],
+        fade: s(0.5), anim: OverlayAnim.slideUp);
+    expect(o.animPose(s(1)).dy, closeTo(OverlayItem.slideUpBy, 1e-9)); // starts below
+    expect(o.animPose(s(1.25)).dy, closeTo(OverlayItem.slideUpBy * 0.25, 1e-9)); // (1 - 0.5)²
+    expect(o.animPose(s(2)).dy, 0);
+    o.anim = OverlayAnim.zoom;
+    expect(o.animPose(s(2.9)).scale, closeTo(1 - OverlayItem.zoomBy * 0.64, 1e-9)); // leaving: k = 0.2
+    expect(OverlayItem.fromJson(o.toJson()).anim, OverlayAnim.zoom);
+  });
+
+  test('inline formatting markup becomes styled spans', () {
+    const base = TextStyle(fontSize: 10, color: Color(0xFFFFFFFF));
+    final spans = richSpans('Hola **mundo ++grande++** y {#FF0000 rojo} ~fin~', base);
+    TextSpan at(int i) => spans[i] as TextSpan;
+    final bold = at(1).children!;
+    expect((bold[0] as TextSpan).style!.fontWeight, FontWeight.w900);
+    final big = (bold[1] as TextSpan).children!.single as TextSpan;
+    expect([big.text, big.style!.fontSize, big.style!.fontWeight], ['grande', 16.0, FontWeight.w900]); // nested: bold + big
+    final red = at(3).children!.single as TextSpan;
+    expect([red.text, red.style!.color], ['rojo', const Color(0xFFFF0000)]);
+    expect((at(5).children!.single as TextSpan).style!.fontStyle, FontStyle.italic);
+    expect(plainText('Hola **mundo ++grande++** y {#FF0000 rojo} ~fin~'), 'Hola mundo grande y rojo fin');
+    expect(plainText('sin formato'), 'sin formato');
+  });
+
+  testWidgets('cards: icon and shadow make room, PNG icon loads before export', (tester) async {
+    final card = OverlayItem(kind: OverlayKind.text, from: s(0), to: s(1), w: 0.5, h: 0.1, keys: [Keyframe(s(0), 0, 0)],
+        text: 'Hola', background: 0xF2161A22, alignLeft: true);
+    final plain = fitTextHeight(card, 16 / 9);
+    card.shadow = true;
+    final shadowed = fitTextHeight(card, 16 / 9);
+    card.iconSticker = 'star';
+    final withIcon = fitTextHeight(card, 16 / 9);
+    expect(shadowed, greaterThan(plain)); // room for the shadow around the card
+    expect(withIcon, greaterThan(shadowed)); // the icon is taller than one line
+    card.iconPos = IconPos.top;
+    expect(fitTextHeight(card, 16 / 9), greaterThan(withIcon)); // icon above the text adds its height
+    card
+      ..iconPos = IconPos.left
+      ..iconScale = 2;
+    expect(fitTextHeight(card, 16 / 9), greaterThan(withIcon));
+    card.iconScale = 1;
+    // Real file IO must run outside the widget test's fake async zone.
+    final png = File('${(await tester.runAsync(() => Directory.systemTemp.createTemp('ic')))!.path}/i.png');
+    await tester.runAsync(() => runFfmpeg(['-f', 'lavfi', '-i', 'color=c=red:s=8x8', '-frames:v', '1', png.path]));
+    card
+      ..iconSticker = null
+      ..iconPath = png.path
+      ..h = withIcon;
+    final out = (await tester.runAsync(() => renderTextPng(card, 640, 360)))!;
+    final img = (await tester.runAsync(() async => (await (await ui.instantiateImageCodec(out)).getNextFrame()).image))!;
+    final px = (await tester.runAsync(() => img.toByteData()))!;
+    // Icon sits at the card's left, vertically centred: margin 10.8 + pad 7.9 + half of 31 px.
+    final x = 34, y = img.height ~/ 2;
+    final o = (y * img.width + x) * 4;
+    expect(px.getUint8(o) > 240 && px.getUint8(o + 1) < 15, isTrue, reason: 'red icon pixel'); // scaled: not exactly 255
+  });
+
+  test('system font lists parse on Linux, Android and Windows', () {
+    expect(parseFcList('Noto Sans\nInconsolata,Inconsolata Condensed\nnoto Serif\n.Hidden\nInconsolata\n'),
+        ['Inconsolata', 'Noto Sans', 'noto Serif']);
+    expect(
+        parseAndroidFontsXml('<family name="sans-serif"><font/></family><family name="serif"/>'
+            '<alias name="arial" to="sans-serif"/><alias name="sans-serif-light" to="sans-serif" weight="300"/>'),
+        ['sans-serif', 'sans-serif-light', 'serif']);
+    expect(
+        parseWindowsFontRegistry('HKEY_LOCAL_MACHINE\\SOFTWARE\n'
+            '    Arial (TrueType)    REG_SZ    arial.ttf\n'
+            '    Arial Bold Italic (TrueType)    REG_SZ    arialbi.ttf\n'
+            '    Cambria & Cambria Math (TrueType)    REG_SZ    cambria.ttc\n'
+            '    Segoe UI Semibold (TrueType)    REG_SZ    seguisb.ttf\n'),
+        ['Arial', 'Cambria', 'Cambria Math', 'Segoe UI']);
+  });
+
+  testWidgets('stickers and outlined text render at output size', (tester) async {
+    Future<ui.Image> decode(List<int> png) async =>
+        (await (await ui.instantiateImageCodec(Uint8List.fromList(png))).getNextFrame()).image;
+    // flutter_test only loads a test font; stickers need the real Material icon font from the SDK.
+    await tester.runAsync(() async {
+      final otf = File('${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf');
+      await (FontLoader('MaterialIcons')..addFont(otf.readAsBytes().then((b) => ByteData.sublistView(b)))).load();
+    });
+    final st = OverlayItem(kind: OverlayKind.sticker, from: s(0), to: s(1), w: 0.2, h: 0.3, keys: [Keyframe(s(0), 0, 0)],
+        sticker: 'heart', color: 0xFFFF0000);
+    final img = (await tester.runAsync(() async => decode(await renderStickerPng(st, 640, 360))))!;
+    expect([img.width, img.height], [128, 108]);
+    final px = (await tester.runAsync(() => img.toByteData()))!; // RGBA
+    final mid = ((54 * 128) + 64) * 4;
+    expect([px.getUint8(mid), px.getUint8(mid + 1), px.getUint8(mid + 3)], [255, 0, 255]); // heart centre: opaque red
+    expect(stickerIcon('nope'), isNull);
+
+    // Drawn badges: explicit label is a solid black box; the meme glasses are opaque pixels.
+    Future<ByteData> badge(String key, double w, double h) async {
+      final o = OverlayItem(kind: OverlayKind.sticker, from: s(0), to: s(1), w: w, h: h, keys: [Keyframe(s(0), 0, 0)],
+          sticker: key, color: stickerDef(key)!.color);
+      return (await tester.runAsync(() async => (await decode(await renderStickerPng(o, 640, 360))).toByteData()))!;
+    }
+    final ex = await badge('explicit', 0.25, 0.28); // 160x100 px, aspect 1.6
+    expect([ex.getUint8(4 * (50 * 160 + 3)), ex.getUint8(4 * (50 * 160 + 3) + 3)], [0x11, 255]); // left edge: black, opaque
+    final glasses = await badge('sunglasses', 0.5, 0.2); // 320x72
+    expect(glasses.getUint8(4 * (36 * 320 + 40) + 3), 255); // left lens, middle row: solid
+    for (final (_, g) in stickerGroups) {
+      for (final MapEntry(key: k, value: d) in g.entries) {
+        expect(d.icon != null || d.shape != null, isTrue, reason: k);
+      }
+    }
+
+    int dark(ByteData b) {
+      var n = 0;
+      for (var i = 0; i < b.lengthInBytes; i += 4) {
+        if (b.getUint8(i + 3) > 200 && b.getUint8(i) < 60) n++;
+      }
+      return n;
+    }
+    final t = OverlayItem(kind: OverlayKind.text, from: s(0), to: s(1), w: 0.5, h: 0.2, keys: [Keyframe(s(0), 0, 0)],
+        text: 'Hola', background: 0, color: 0xFFFFFFFF);
+    final plain = (await tester.runAsync(() async => (await decode(await renderTextPng(t, 640, 360))).toByteData()))!;
+    t.outline = true;
+    final outlined = (await tester.runAsync(() async => (await decode(await renderTextPng(t, 640, 360))).toByteData()))!;
+    expect(dark(plain), 0);
+    expect(dark(outlined), greaterThan(50)); // white letters get a black edge
+    final back = OverlayItem.fromJson(t.toJson());
+    expect([back.outline, back.bold, back.italic, back.fontFamily], [true, true, false, null]);
   });
 
   test('parseProbe swaps size for rotated phone video', () {
@@ -361,6 +492,80 @@ void main() {
       expect(kept.length, lessThan(6));
     });
 
+    test('rotated overlay turns around its own centre', () async {
+      final png = '${dir.path}/wide.png';
+      await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=red:s=64x32,format=rgba', '-frames:v', '1', png]);
+      final p = Project(clips: [clip(a, 0, 1, 4)], overlays: [
+        OverlayItem(kind: OverlayKind.image, from: s(0), to: s(1), w: 0.25, h: 0.25, keys: [Keyframe(s(0), 0.375, 0.375)],
+            path: png, angle: 90),
+      ]);
+      final out = '${dir.path}/rot.mp4';
+      await exportProject(p, out, ExportMode.precise);
+      Future<bool> red(int x, int y) async {
+        final v = (await Process.run('ffmpeg', ['-v', 'error', '-ss', '0.5', '-i', out, '-frames:v', '1',
+                '-vf', 'format=rgb24,crop=1:1:$x:$y', '-f', 'rawvideo', '-'], stdoutEncoding: null))
+            .stdout as List<int>;
+        return v[0] > 180 && v[1] < 90 && v[2] < 90;
+      }
+      // Box 80x60 at (120,90); turned 90° it is 60x80 around the same centre (160,120).
+      expect(await red(160, 120), isTrue);
+      expect(await red(160, 85), isTrue, reason: 'taller after turning');
+      expect(await red(124, 120), isFalse, reason: 'narrower after turning');
+    });
+
+    test('cross transitions blend at the cut and keep the total length', () async {
+      final red = '${dir.path}/red.mp4', blue = '${dir.path}/blue.mp4';
+      for (final (f, col) in [(red, 'red'), (blue, 'blue')]) {
+        await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=$col:s=320x240:r=25:d=4', '-f', 'lavfi', '-i', 'sine=d=4',
+          '-c:v', 'libx264', '-c:a', 'aac', '-shortest', f]);
+      }
+      Future<List<int>> px(String f, double t) async => (await Process.run('ffmpeg', ['-v', 'error', '-ss', '$t', '-i', f,
+              '-frames:v', '1', '-vf', 'format=rgb24,crop=1:1:160:120', '-f', 'rawvideo', '-'], stdoutEncoding: null))
+          .stdout as List<int>;
+      // Handles available on both sides of the cut.
+      final p = Project(clips: [
+        clip(red, 1, 3, 4)
+          ..transition = Transition.dissolve
+          ..transitionLength = s(1),
+        clip(blue, 1, 3, 4),
+      ]);
+      final out = '${dir.path}/xf.mp4';
+      await exportProject(p, out, ExportMode.precise);
+      final info = await probe(out);
+      expect(info.duration.inMilliseconds, closeTo(4000, 100)); // unchanged
+      final mid = await px(out, 2.0);
+      expect(mid[0] > 70 && mid[2] > 70, isTrue, reason: 'half red, half blue at the cut: $mid');
+      expect((await px(out, 1.0))[0], greaterThan(200)); // still red
+      expect((await px(out, 3.0))[2], greaterThan(200)); // already blue
+      // No handles (clips use whole files): edge frames are held, length still unchanged; slide works too.
+      final q = Project(clips: [
+        clip(red, 0, 4, 4)
+          ..transition = Transition.slide
+          ..transitionLength = s(1),
+        clip(blue, 0, 4, 4),
+      ]);
+      await exportProject(q, out, ExportMode.precise);
+      expect((await probe(out)).duration.inMilliseconds, closeTo(8000, 100));
+    });
+
+    test('animated overlays export (slide and zoom)', () async {
+      final png = '${dir.path}/anim.png';
+      await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=red:s=64x32,format=rgba', '-frames:v', '1', png]);
+      for (final anim in [OverlayAnim.slideUp, OverlayAnim.slideLeft, OverlayAnim.zoom]) {
+        final p = Project(clips: [clip(a, 0, 2, 4)], overlays: [
+          OverlayItem(kind: OverlayKind.image, from: s(0.2), to: s(1.8), w: 0.25, h: 0.25, keys: [Keyframe(s(0), 0.375, 0.375)],
+              path: png, fade: s(0.5), anim: anim, angle: anim == OverlayAnim.zoom ? 15 : 0),
+        ]);
+        final out = '${dir.path}/anim.mp4';
+        await exportProject(p, out, ExportMode.precise);
+        // Fully in at 1 s: the box centre is red.
+        final v = (await Process.run('ffmpeg', ['-v', 'error', '-ss', '1', '-i', out, '-frames:v', '1',
+                '-vf', 'format=rgb24,crop=1:1:160:120', '-f', 'rawvideo', '-'], stdoutEncoding: null))
+            .stdout as List<int>;
+        expect(v[0] > 180 && v[1] < 90, isTrue, reason: '$anim: $v');
+      }
+    });
+
     test('fast stream-copies same-format clips', () async {
       final p = Project(clips: [clip(a, 1, 2, 4), clip(a, 3, 4, 4)]);
       final out = '${dir.path}/fast.mp4';
@@ -377,6 +582,55 @@ void main() {
     await Future.wait([for (var i = 0; i < 20; i++) writeAtomic(f, 'v$i')]);
     expect(f.readAsStringSync(), startsWith('v'));
     expect(dir.listSync().length, 1);
+    await dir.delete(recursive: true);
+  });
+
+  test('media panel survives JSON and is rebuilt for older projects', () {
+    final p = Project(media: [MediaItem(path: '/v/a.mp4', kind: MediaKind.video, duration: s(3), created: DateTime.utc(2026, 1, 1))]);
+    final back = Project.decode(p.encode()).media.single;
+    expect([back.path, back.kind, back.duration, back.created], ['/v/a.mp4', MediaKind.video, s(3), DateTime.utc(2026, 1, 1)]);
+    final old = Project.decode('{"version":5,"clips":[{"path":"/v/a.mp4","startUs":0,"endUs":1000000,"sourceUs":2000000},'
+        '{"path":"/v/a.mp4","startUs":1000000,"endUs":2000000,"sourceUs":2000000}],'
+        '"audio":[{"path":"/m.mp3","startUs":0,"endUs":1,"sourceUs":1,"atUs":0}],'
+        '"overlays":[{"kind":"image","fromUs":0,"toUs":1,"w":0.1,"h":0.1,"keys":[{"tUs":0,"x":0,"y":0}],"path":"/s.png"}]}');
+    expect(old.media.map((m) => '${m.kind.name}:${m.path}'), ['video:/v/a.mp4', 'audio:/m.mp3', 'image:/s.png']);
+  });
+
+  test('import order: recording time, then file name', () {
+    final t1 = DateTime.utc(2026, 11, 1, 10), t2 = DateTime.utc(2026, 11, 1, 10, 2);
+    final files = [('/c/GX020007.MP4', t2), ('/c/GX010007.MP4', t1), ('/c/b.mp4', null), ('/c/A.mp4', null)];
+    final byTime = [...files.take(2)]..sort((a, b) => compareImports(a.$1, a.$2, b.$1, b.$2));
+    expect(byTime.map((f) => f.$1), ['/c/GX010007.MP4', '/c/GX020007.MP4']);
+    final byName = [...files.skip(2)]..sort((a, b) => compareImports(a.$1, a.$2, b.$1, b.$2));
+    expect(byName.map((f) => f.$1), ['/c/A.mp4', '/c/b.mp4']);
+  });
+
+  test('library lists projects newest first, keeps names, skips broken files', () async {
+    final dir = await Directory.systemTemp.createTemp('lib');
+    final lib = Library(dir);
+    final a = lib.newFile();
+    await lib.save(a, Project(clips: [clip('/v/ruta_1.mp4', 0, 1)]));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final b = lib.newFile();
+    await lib.save(b, Project(clips: [clip('/v/x.mp4', 0, 1)])..name = 'Ruta a la sierra');
+    File('${dir.path}/roto.vproj').writeAsStringSync('{no es json');
+    await b.setLastModified(DateTime.now().add(const Duration(seconds: 5)));
+    final list = await lib.list();
+    expect(list.map((e) => e.project.displayName), ['Ruta a la sierra', 'ruta_1']);
+    expect(Project().displayName, 'Proyecto sin título');
+    await dir.delete(recursive: true);
+  });
+
+  test('cancelling stops a running FFmpeg', () async {
+    final dir = await Directory.systemTemp.createTemp('cancel');
+    final cancel = CancelToken();
+    final run = runFfmpeg(['-f', 'lavfi', '-i', 'testsrc=d=600', '-c:v', 'libx264', '${dir.path}/long.mp4'], cancel: cancel);
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    final sw = Stopwatch()..start();
+    cancel.cancel();
+    await expectLater(run, throwsA(isA<CancelledException>()));
+    expect(sw.elapsed, lessThan(const Duration(seconds: 3)));
+    expect(() => runFfmpeg(['-version'], cancel: cancel), throwsA(isA<CancelledException>()));
     await dir.delete(recursive: true);
   });
 

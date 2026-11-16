@@ -67,6 +67,8 @@ flutter:
   uses-material-design: true
   shaders:
     - shaders/pixelate.frag
+  assets:
+    - assets/icon/colibri.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:

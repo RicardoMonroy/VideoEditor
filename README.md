@@ -46,7 +46,8 @@ flutter run -d android
 
 Desde Linux no se pueden compilar binarios de Windows ni de macOS. El workflow
 [.github/workflows/build.yml](.github/workflows/build.yml) los compila en las máquinas de GitHub
-al hacer push a `main`, al crear una etiqueta `v*` o a mano desde la pestaña *Actions*,
+solo al crear una etiqueta `v*` (p. ej. `git tag v0.2.0 && git push --tags`) o a mano desde la pestaña *Actions*,
+para no gastar minutos en cada push;
 y deja cada build como artefacto descargable:
 
 - `colibri-linux-x64.tar.gz`

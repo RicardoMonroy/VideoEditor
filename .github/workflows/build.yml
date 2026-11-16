@@ -2,9 +2,10 @@
 # (desktop apps can't be cross-compiled from one OS). Each job uploads its build as an artifact.
 name: build
 
+# Only for release candidates, to save Actions minutes (private repo: macOS costs 10x, Windows 2x).
+# Day-to-day work is built and tested locally; push a tag like v0.2.0 or run it by hand from Actions.
 on:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 

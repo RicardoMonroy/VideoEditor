@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui' as ui;
@@ -13,6 +14,7 @@ import '../services/atomic_write.dart';
 import '../services/export.dart';
 import '../services/ffmpeg.dart';
 import '../services/tracker.dart';
+import 'stickers.dart';
 import 'text_paint.dart';
 
 /// Owns the project, the preview player and undo history.
@@ -53,12 +55,20 @@ class EditorController extends ChangeNotifier {
   String? _loadedPath;
   bool _seeking = false;
   Duration? _pendingSeek;
-  final _undo = <String>[];
+  final _undo = <String>[], _redo = <String>[];
   // One preview player per extra sound; keyed by identity, pruned when sounds disappear.
   final _audioPlayers = <AudioClip, Player>{};
   final _recorder = AudioRecorder();
 
   bool get canUndo => _undo.isNotEmpty;
+  bool get canRedo => _redo.isNotEmpty;
+
+  /// Records the current state as an undo step; any redo history is now stale.
+  void _snapshot() {
+    _undo.add(project.encode());
+    if (_undo.length > 100) _undo.removeAt(0);
+    _redo.clear();
+  }
 
   // ---- Playback ----
 
@@ -197,8 +207,7 @@ class EditorController extends ChangeNotifier {
   // ---- Editing ----
 
   void _edit(void Function() change) {
-    _undo.add(project.encode());
-    if (_undo.length > 100) _undo.removeAt(0);
+    _snapshot();
     change();
     _afterEdit();
   }
@@ -217,50 +226,82 @@ class EditorController extends ChangeNotifier {
 
   void undo() {
     if (_undo.isEmpty) return;
+    _redo.add(project.encode());
     project = Project.decode(_undo.removeLast());
     _loadedIndex = null;
     _afterEdit();
   }
 
-  /// Probes and appends [paths] to the end of the track. Returns files that could not be read.
-  Future<List<String>> importVideos(List<String> paths) async {
+  void redo() {
+    if (_redo.isEmpty) return;
+    _undo.add(project.encode());
+    project = Project.decode(_redo.removeLast());
+    _loadedIndex = null;
+    _afterEdit();
+  }
+
+  static const _imageExt = {'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif'};
+
+  /// Adds files to the media panel (not the timeline), in recording order so action-cam chunks line up,
+  /// skipping ones already there. Returns files that could not be read.
+  Future<List<String>> importMedia(List<String> paths) async {
     final failed = <String>[];
-    final clips = <Clip>[];
+    final items = <MediaItem>[];
     for (final p in paths) {
+      if (project.media.any((m) => m.path == p)) continue;
       try {
+        if (_imageExt.contains(p.split('.').last.toLowerCase())) {
+          items.add(MediaItem(path: p, kind: MediaKind.image));
+          continue;
+        }
         final info = await probe(p);
-        if (!info.hasVideo) throw const FormatException('no video');
-        clips.add(Clip(
-            path: p, start: Duration.zero, end: info.duration, sourceDuration: info.duration, width: info.width, height: info.height));
+        final kind = info.hasVideo ? MediaKind.video : (info.hasAudio ? MediaKind.audio : throw const FormatException('no media'));
+        items.add(MediaItem(
+            path: p, kind: kind, duration: info.duration, width: info.width, height: info.height, created: info.created));
       } catch (_) {
         failed.add(p);
       }
     }
-    if (clips.isNotEmpty) _edit(() => project.clips.addAll(clips));
+    items.sort((a, b) => compareImports(a.path, a.created, b.path, b.created));
+    if (items.isNotEmpty) _edit(() => project.media.addAll(items));
     return failed;
   }
 
-  /// Adds sound files at the playhead. Returns files that could not be read.
-  Future<List<String>> importAudio(List<String> paths) async {
-    final failed = <String>[];
-    final added = <AudioClip>[];
-    for (final p in paths) {
-      try {
-        final info = await probe(p);
-        if (!info.hasAudio) throw const FormatException('no audio');
-        added.add(AudioClip(path: p, start: Duration.zero, end: info.duration, sourceDuration: info.duration, at: position));
-      } catch (_) {
-        failed.add(p);
-      }
+  void removeMedia(MediaItem m) => _edit(() => project.media.remove(m));
+
+  /// Whether [m] is used anywhere on the timeline.
+  bool onTimeline(MediaItem m) =>
+      project.clips.any((c) => c.path == m.path) ||
+      project.audio.any((a) => a.path == m.path) ||
+      project.overlays.any((o) => o.path == m.path);
+
+  Clip _clipOf(MediaItem m) =>
+      Clip(path: m.path, start: Duration.zero, end: m.duration, sourceDuration: m.duration, width: m.width, height: m.height);
+
+  /// Puts [m] on the timeline: videos at the end of the track, sounds and images at the playhead.
+  Future<void> addMedia(MediaItem m) async {
+    switch (m.kind) {
+      case MediaKind.video:
+        _edit(() {
+          project.clips.add(_clipOf(m));
+          selected = project.clips.length - 1;
+          selectedAudio = selectedOverlay = selectedSubtitle = null;
+        });
+      case MediaKind.audio:
+        _edit(() {
+          project.audio.add(AudioClip(path: m.path, start: Duration.zero, end: m.duration, sourceDuration: m.duration, at: position));
+          selectedAudio = project.audio.length - 1;
+          selected = selectedOverlay = selectedSubtitle = null;
+        });
+      case MediaKind.image:
+        await addImage(m.path);
     }
-    if (added.isNotEmpty) {
-      _edit(() {
-        project.audio.addAll(added);
-        selected = selectedOverlay = selectedSubtitle = null;
-        selectedAudio = project.audio.length - 1;
-      });
-    }
-    return failed;
+  }
+
+  /// Appends every video in the panel that isn't on the timeline yet, in panel order (e.g. a whole ride).
+  void addAllVideos() {
+    final todo = project.media.where((m) => m.kind == MediaKind.video && !onTimeline(m)).toList();
+    if (todo.isNotEmpty) _edit(() => project.clips.addAll(todo.map(_clipOf)));
   }
 
   void select(int? index) {
@@ -396,6 +437,30 @@ class EditorController extends ChangeNotifier {
         kind: OverlayKind.image, from: r.from, to: r.to, w: w, h: h, keys: [Keyframe(r.from, (1 - w) / 2, (1 - h) / 2)], path: path));
   }
 
+  /// Floating info card (rounded, shadowed, icon on the left, mixed formatting), like YouTube explainer callouts.
+  int addCard(String text) {
+    final r = _newRange();
+    final o = OverlayItem(
+      kind: OverlayKind.text,
+      from: r.from,
+      to: r.to,
+      w: 0.46,
+      h: 0.12,
+      keys: [Keyframe(r.from, 0.04, 0.06)],
+      text: text,
+      fontSize: 0.045,
+      bold: false,
+      background: 0xF2161A22,
+      radius: 0.03,
+      shadow: true,
+      alignLeft: true,
+      iconSticker: 'star',
+      fade: const Duration(milliseconds: 300),
+    );
+    o.setSize(o.w, fitTextHeight(o, project.aspect));
+    return _addOverlay(o);
+  }
+
   /// Big centered title that fades in and out.
   int addTitle(String text) {
     final r = _newRange();
@@ -416,6 +481,25 @@ class EditorController extends ChangeNotifier {
     return _addOverlay(o);
   }
 
+  /// Adds built-in sticker [key] at the playhead, centered, with its own proportions and colour.
+  int addSticker(String key) {
+    final def = stickerDef(key)!;
+    final r = _newRange();
+    final w = (0.16 * math.sqrt(def.aspect)).clamp(0.08, 0.6);
+    final h = (w * project.aspect / def.aspect).clamp(0.02, 1.0);
+    return _addOverlay(OverlayItem(
+      kind: OverlayKind.sticker,
+      from: r.from,
+      to: r.to,
+      w: w,
+      h: h,
+      keys: [Keyframe(r.from, (1 - w) / 2, (1 - h) / 2)],
+      sticker: key,
+      color: def.color,
+      outline: def.icon != null, // glyphs need an edge to read over footage; badges have their own
+    ));
+  }
+
   int addPixelate() {
     final r = _newRange();
     return _addOverlay(
@@ -432,9 +516,20 @@ class EditorController extends ChangeNotifier {
 
   void resizeOverlay(int i, double dw, double dh) {
     final o = project.overlays[i];
-    o.setSize(o.w + dw, o.h + dh);
-    // Text height follows its wrapped content, not the drag.
+    // Stickers keep their proportions on screen; text height follows its wrapped content, not the drag.
+    final ratio = stickerDef(o.sticker)?.aspect ?? 1;
+    final nw = o.w + (o.kind == OverlayKind.sticker ? (dw + dh / project.aspect * ratio) / 2 : dw);
+    o.setSize(nw, o.kind == OverlayKind.sticker ? nw * project.aspect / ratio : o.h + dh);
     if (o.kind == OverlayKind.text) o.setSize(o.w, fitTextHeight(o, project.aspect));
+    notifyListeners();
+  }
+
+  /// Live rotation (wrap in [beginTrim]/[endTrim]); snaps to right angles within 4°, range -180..180.
+  void rotateOverlay(int i, double degrees) {
+    var a = (degrees + 180) % 360 - 180;
+    final right = (a / 90).round() * 90.0;
+    if ((a - right).abs() < 4) a = right == 180 ? -180 : right;
+    project.overlays[i].angle = a;
     notifyListeners();
   }
 
@@ -507,7 +602,7 @@ class EditorController extends ChangeNotifier {
   void splitAtPlayhead() {
     final p = project.locate(position);
     if (p == null) return;
-    _undo.add(project.encode());
+    _snapshot();
     if (!project.split(position)) {
       _undo.removeLast(); // too close to a clip edge
       return;
@@ -583,7 +678,7 @@ class EditorController extends ChangeNotifier {
   // Handle drags: one undo entry per drag, preview follows the edge being moved.
   void beginTrim() {
     unawaited(player.pause());
-    _undo.add(project.encode());
+    _snapshot();
   }
 
   void dragStart(int index, Duration delta) {
@@ -690,13 +785,6 @@ class EditorController extends ChangeNotifier {
     });
   }
 
-  void newProject() => _edit(() {
-        project = Project();
-        selected = selectedAudio = selectedOverlay = selectedSubtitle = null;
-        position = Duration.zero;
-        _loadedIndex = null;
-      });
-
   /// Fills in frame sizes for clips saved before sizes were stored (project v1/v2).
   Future<void> _fillSizes(Project p) async {
     for (final c in p.clips.where((c) => c.width == 0)) {
@@ -709,57 +797,95 @@ class EditorController extends ChangeNotifier {
     }
   }
 
-  Future<void> loadProject(Project p) async {
+  // ---- Project file ----
+
+  /// File the open project autosaves to; null on the home screen.
+  File? file;
+
+  /// Media files [p] uses that no longer exist (e.g. Android cleared the picker's cache).
+  static List<String> missingMedia(Project p) => {
+        for (final c in p.clips) c.path,
+        for (final a in p.audio) a.path,
+        for (final o in p.overlays)
+          if (o.path != null) o.path!,
+      }.where((path) => !File(path).existsSync()).toList();
+
+  /// Opens [p] (stored in [f]) for editing. With [dropMissing], media that no longer exists is removed;
+  /// the caller asks the user first, since the next autosave makes that permanent.
+  Future<void> open(File f, Project p, {bool dropMissing = false}) async {
+    if (dropMissing) {
+      final gone = missingMedia(p).toSet();
+      p.clips.removeWhere((c) => gone.contains(c.path));
+      p.audio.removeWhere((a) => gone.contains(a.path));
+      p.overlays.removeWhere((o) => gone.contains(o.path));
+    }
     await _fillSizes(p);
-    _load(p);
+    file = f;
+    project = p;
+    _undo.clear();
+    _redo.clear();
+    selected = selectedAudio = selectedOverlay = selectedSubtitle = null;
+    position = Duration.zero;
+    _loadedIndex = null;
+    _loadedPath = null;
+    if (p.clips.isNotEmpty) await seek(Duration.zero);
+    notifyListeners();
   }
 
-  void _load(Project p) => _edit(() {
-        project = p;
-        selected = selectedAudio = selectedOverlay = selectedSubtitle = null;
-        position = Duration.zero;
-        _loadedIndex = null;
-      });
+  /// Saves and leaves the project, back to the home screen.
+  Future<void> close() async {
+    if (recording) await stopRecording();
+    await player.stop();
+    await _autosave();
+    // A project left with no clips has nothing worth keeping; don't litter the home screen with it.
+    if (project.clips.isEmpty && project.media.isEmpty && file != null && await file!.exists()) await file!.delete();
+    for (final pl in _audioPlayers.values) {
+      unawaited(pl.dispose());
+    }
+    _audioPlayers.clear();
+    file = null;
+    project = Project();
+    _undo.clear();
+    _redo.clear();
+    selected = selectedAudio = selectedOverlay = selectedSubtitle = null;
+    position = Duration.zero;
+    _loadedIndex = null;
+    _loadedPath = null;
+    notifyListeners();
+  }
+
+  void rename(String name) => _edit(() => project.name = name.trim().isEmpty ? null : name.trim());
 
   // ---- Autosave ----
 
-  static Future<File> _autosaveFile() async => File('${(await getApplicationSupportDirectory()).path}/autosave.vproj');
-
   Future<void> _saving = Future.value();
 
-  /// Queues a save of the current project. Saves run one at a time so an older
+  /// True while a save is pending, for the "Guardando…" / "Guardado" hint.
+  bool saving = false;
+
+  /// Queues a save of the current project to [file]. Saves run one at a time so an older
   /// snapshot can never land after a newer one; a failed save is logged, not fatal.
   Future<void> _autosave() {
+    final f = file;
+    if (f == null) return _saving;
     final text = project.encode();
+    saving = true;
     return _saving = _saving.then((_) async {
       try {
-        await writeAtomic(await _autosaveFile(), text);
+        await writeAtomic(f, text);
       } catch (e) {
         debugPrint('Autosave failed: $e');
       }
+      saving = false;
+      if (!_disposed) notifyListeners();
     });
   }
 
-  /// Restores the last session, dropping clips whose source file is gone.
-  Future<void> restore() async {
-    try {
-      final f = await _autosaveFile();
-      if (!await f.exists()) return;
-      final p = Project.decode(await f.readAsString());
-      p.clips.removeWhere((c) => !File(c.path).existsSync());
-      p.audio.removeWhere((a) => !File(a.path).existsSync());
-      p.overlays.removeWhere((o) => o.path != null && !File(o.path!).existsSync());
-      await _fillSizes(p);
-      project = p;
-      if (p.clips.isNotEmpty) await seek(Duration.zero);
-      notifyListeners();
-    } catch (e) {
-      debugPrint('Autosave restore failed: $e');
-    }
-  }
+  bool _disposed = false;
 
   @override
   void dispose() {
+    _disposed = true;
     for (final s in _subs) {
       unawaited(s.cancel());
     }

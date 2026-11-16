@@ -13,6 +13,20 @@ class FfmpegException implements Exception {
   String toString() => 'FFmpeg failed:\n$log';
 }
 
+/// Lets the UI stop a running export: [cancel] kills the FFmpeg process in flight
+/// and makes the next [runFfmpeg] call fail fast.
+class CancelToken {
+  bool cancelled = false;
+  void Function()? _stop;
+
+  void cancel() {
+    cancelled = true;
+    _stop?.call();
+  }
+}
+
+class CancelledException implements Exception {}
+
 /// Android/macOS use the bundled ffmpeg_kit build; Linux/Windows use the system binaries.
 bool get _useKit => Platform.isAndroid || Platform.isMacOS;
 
@@ -30,14 +44,17 @@ final _timeRe = RegExp(r'time=(\d+):(\d+):(\d+\.\d+)');
 
 /// Runs FFmpeg with [args] (no leading `ffmpeg`). Overwrites outputs.
 /// [onTime] receives the output time already encoded, for progress bars.
-Future<void> runFfmpeg(List<String> args, {void Function(Duration)? onTime}) async {
+Future<void> runFfmpeg(List<String> args, {void Function(Duration)? onTime, CancelToken? cancel}) async {
+  if (cancel?.cancelled ?? false) throw CancelledException();
   final full = ['-hide_banner', '-y', ...args];
   if (_useKit) {
     final done = Completer<void>();
-    await FFmpegKit.executeWithArgumentsAsync(
+    final session = await FFmpegKit.executeWithArgumentsAsync(
       full,
       (session) async {
-        if (ReturnCode.isSuccess(await session.getReturnCode())) {
+        if (cancel?.cancelled ?? false) {
+          done.completeError(CancelledException());
+        } else if (ReturnCode.isSuccess(await session.getReturnCode())) {
           done.complete();
         } else {
           done.completeError(FfmpegException(await session.getLogsAsString()));
@@ -46,9 +63,15 @@ Future<void> runFfmpeg(List<String> args, {void Function(Duration)? onTime}) asy
       null,
       onTime == null ? null : (s) => onTime(Duration(milliseconds: s.getTime().toInt())),
     );
-    return done.future;
+    cancel?._stop = () => FFmpegKit.cancel(session.getSessionId());
+    try {
+      return await done.future;
+    } finally {
+      cancel?._stop = null;
+    }
   }
   final p = await Process.start(_tool('ffmpeg'), full);
+  cancel?._stop = p.kill;
   final log = StringBuffer();
   final stderrDone = p.stderr
       .transform(utf8.decoder)
@@ -65,7 +88,9 @@ Future<void> runFfmpeg(List<String> args, {void Function(Duration)? onTime}) asy
   });
   final drainOut = p.stdout.drain<void>();
   final code = await p.exitCode;
+  cancel?._stop = null;
   await Future.wait([stderrDone, drainOut]);
+  if (cancel?.cancelled ?? false) throw CancelledException();
   if (code != 0) throw FfmpegException(log.toString());
 }
 
@@ -82,8 +107,11 @@ Future<String> runFfprobe(List<String> args) async {
 }
 
 class MediaInfo {
-  MediaInfo({required this.duration, required this.width, required this.height, required this.fps, required this.hasAudio});
+  MediaInfo({required this.duration, required this.width, required this.height, required this.fps, required this.hasAudio, this.created});
   final Duration duration;
+
+  /// Recording time from the container metadata, when the camera wrote one.
+  final DateTime? created;
 
   /// Width is 0 for audio-only files.
   bool get hasVideo => width > 0;
@@ -97,7 +125,7 @@ class MediaInfo {
 Future<MediaInfo> probe(String path) async {
   final out = await runFfprobe([
     '-v', 'error',
-    '-show_entries', 'format=duration:stream=codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation',
+    '-show_entries', 'format=duration:format_tags=creation_time:stream=codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation',
     '-of', 'json',
     path,
   ]);
@@ -127,5 +155,6 @@ MediaInfo parseProbe(String json) {
     height: h,
     fps: fps > 0 && fps <= 240 ? fps : 30,
     hasAudio: streams.any((s) => s['codec_type'] == 'audio'),
+    created: DateTime.tryParse(j['format']['tags']?['creation_time'] as String? ?? ''),
   );
 }

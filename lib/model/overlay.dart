@@ -1,4 +1,12 @@
-enum OverlayKind { text, image, pixelate }
+import 'dart:math' as math;
+
+enum OverlayKind { text, image, pixelate, sticker }
+
+/// Where a text card's icon sits relative to the text.
+enum IconPos { left, right, top }
+
+/// How an overlay enters and leaves (over [OverlayItem.fade]); all include a fade.
+enum OverlayAnim { fade, slideUp, slideLeft, zoom }
 
 /// Box position (top-left, normalized 0..1 of the output frame) at sequence time [t].
 class Keyframe {
@@ -30,6 +38,20 @@ class OverlayItem {
     this.path,
     this.block = 0.03,
     this.fade = Duration.zero,
+    this.fontFamily,
+    this.bold = true,
+    this.italic = false,
+    this.outline = false,
+    this.sticker,
+    this.angle = 0,
+    this.radius = 0.012,
+    this.shadow = false,
+    this.alignLeft = false,
+    this.iconSticker,
+    this.iconPath,
+    this.iconScale = 1,
+    this.iconPos = IconPos.left,
+    this.anim = OverlayAnim.fade,
   }) : keys = keys..sort((a, b) => a.t.compareTo(b.t));
 
   final OverlayKind kind;
@@ -60,6 +82,55 @@ class OverlayItem {
 
   /// Fade in at [from] and out at [to] (text and images).
   Duration fade;
+
+  /// System font family for text; null = the app's default font.
+  String? fontFamily;
+  bool bold, italic;
+
+  /// Dark outline around the letters, readable over any footage.
+  bool outline;
+
+  /// Sticker key in the built-in catalog (lib/editor/stickers.dart); drawn in [color].
+  String? sticker;
+
+  /// Clockwise rotation in degrees around the box centre (text, stickers, images).
+  double angle;
+
+  // Text card styling.
+  /// Corner radius of the background, as a fraction of the frame height.
+  double radius;
+
+  /// Drop shadow under the card (or under the letters when there's no background).
+  bool shadow;
+  bool alignLeft;
+
+  /// Picture at the card's left: a built-in sticker key, or an image file (PNG with transparency).
+  String? iconSticker, iconPath;
+
+  bool get hasIcon => iconSticker != null || iconPath != null;
+
+  /// Icon size relative to the default (about two lines of text).
+  double iconScale;
+  IconPos iconPos;
+
+  OverlayAnim anim;
+
+  /// Entry/exit progress at [t]: 0 at the very start/end, 1 once fully in. Without [fade] always 1.
+  double animProgress(Duration t) => opacityAt(t);
+
+  /// Animation pose at [t]: offset (fractions of the frame) and scale; opacity is [opacityAt].
+  /// Eases out quadratically: e = (1 - k)², where k is [animProgress].
+  ({double dx, double dy, double scale}) animPose(Duration t) {
+    final e = math.pow(1 - animProgress(t), 2).toDouble();
+    return switch (anim) {
+      OverlayAnim.fade => (dx: 0, dy: 0, scale: 1),
+      OverlayAnim.slideUp => (dx: 0, dy: slideUpBy * e, scale: 1),
+      OverlayAnim.slideLeft => (dx: -slideLeftBy * e, dy: 0, scale: 1),
+      OverlayAnim.zoom => (dx: 0, dy: 0, scale: 1 - zoomBy * e),
+    };
+  }
+
+  static const slideUpBy = 0.06, slideLeftBy = 0.08, zoomBy = 0.15;
 
   Duration get length => to - from;
 
@@ -150,6 +221,20 @@ class OverlayItem {
         'path': path,
         'block': block,
         'fadeUs': fade.inMicroseconds,
+        if (fontFamily != null) 'fontFamily': fontFamily,
+        'bold': bold,
+        'italic': italic,
+        'outline': outline,
+        if (sticker != null) 'sticker': sticker,
+        if (angle != 0) 'angle': angle,
+        'radius': radius,
+        'shadow': shadow,
+        'alignLeft': alignLeft,
+        if (iconSticker != null) 'iconSticker': iconSticker,
+        if (iconPath != null) 'iconPath': iconPath,
+        if (iconScale != 1) 'iconScale': iconScale,
+        if (iconPos != IconPos.left) 'iconPos': iconPos.name,
+        if (anim != OverlayAnim.fade) 'anim': anim.name,
       };
 
   factory OverlayItem.fromJson(Map<String, dynamic> j) => OverlayItem(
@@ -167,5 +252,19 @@ class OverlayItem {
         path: j['path'] as String?,
         block: (j['block'] as num?)?.toDouble() ?? 0.03,
         fade: Duration(microseconds: j['fadeUs'] as int? ?? 0),
+        fontFamily: j['fontFamily'] as String?,
+        bold: j['bold'] as bool? ?? true,
+        italic: j['italic'] as bool? ?? false,
+        outline: j['outline'] as bool? ?? false,
+        sticker: j['sticker'] as String?,
+        angle: (j['angle'] as num?)?.toDouble() ?? 0,
+        radius: (j['radius'] as num?)?.toDouble() ?? 0.012,
+        shadow: j['shadow'] as bool? ?? false,
+        alignLeft: j['alignLeft'] as bool? ?? false,
+        iconSticker: j['iconSticker'] as String?,
+        iconPath: j['iconPath'] as String?,
+        iconScale: (j['iconScale'] as num?)?.toDouble() ?? 1,
+        iconPos: IconPos.values.asNameMap()[j['iconPos']] ?? IconPos.left,
+        anim: OverlayAnim.values.asNameMap()[j['anim']] ?? OverlayAnim.fade,
       );
 }

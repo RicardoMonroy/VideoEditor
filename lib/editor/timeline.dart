@@ -288,11 +288,24 @@ class TimelineState extends State<Timeline> {
           fit: StackFit.expand,
           children: [
             _Strip(clip: clip, width: width, pps: pps),
-            if (clip.muted || clip.volume != 1 || clip.audioOffset != Duration.zero)
+            Positioned(
+              left: 4,
+              bottom: 4,
+              child: Row(children: [
+                if (clip.muted) _badge(Icons.volume_off) else if (clip.hasAudioEdits) _badge(Icons.tune),
+                if (clip.speed != 1)
+                  Text('${clip.speed}x', style: const TextStyle(fontSize: 11, color: Colors.white, shadows: [Shadow(blurRadius: 3)])),
+                if (clip.rotation != 0) _badge(Icons.rotate_right),
+                if (clip.hasColor) _badge(Icons.palette),
+              ]),
+            ),
+            if (clip.transition != Transition.none)
               Positioned(
-                left: 4,
-                bottom: 4,
-                child: Icon(clip.muted ? Icons.volume_off : Icons.tune, size: 16, color: Colors.white, shadows: const [Shadow(blurRadius: 3)]),
+                right: 0,
+                top: 0,
+                bottom: 0,
+                width: 6,
+                child: ColoredBox(color: clip.transition == Transition.black ? Colors.black : Colors.white),
               ),
             if (sel) ...[
               Positioned(left: 0, top: 0, bottom: 0, child: _handle(i, start: true, scheme: scheme)),
@@ -303,6 +316,8 @@ class TimelineState extends State<Timeline> {
       ),
     );
   }
+
+  static Widget _badge(IconData icon) => Icon(icon, size: 15, color: Colors.white, shadows: const [Shadow(blurRadius: 3)]);
 
   Widget _handle(int i, {required bool start, required ColorScheme scheme}) => _edge(
         start: start,
@@ -324,7 +339,7 @@ class _Strip extends StatelessWidget {
   Widget build(BuildContext context) {
     if (width < 1) return const SizedBox();
     final count = (width / TimelineState.thumbW).ceil().clamp(1, TimelineState.maxThumbs);
-    final tileDur = clip.length * (1 / count);
+    final tileDur = clip.sourceLength * (1 / count); // tiles sample source time
     return Row(
       children: [
         for (var k = 0; k < count; k++)

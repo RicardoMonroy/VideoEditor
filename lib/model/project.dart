@@ -12,6 +12,15 @@ const maxVolume = 2.0;
 
 Duration _us(Object? v) => Duration(microseconds: (v as int?) ?? 0);
 
+double _d(Object? v, double def) => (v as num?)?.toDouble() ?? def;
+
+/// Speeds a clip can play at.
+const speeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0];
+
+/// Transition into the next clip (or out of the video, for the last clip).
+/// Dips to a colour, so clips never overlap and the timeline keeps its length.
+enum Transition { none, black, white }
+
 /// A segment [start, end) of a source file placed on the main video track.
 class Clip {
   Clip({
@@ -24,6 +33,13 @@ class Clip {
     this.audioOffset = Duration.zero,
     this.width = 0,
     this.height = 0,
+    this.speed = 1,
+    this.rotation = 0,
+    this.brightness = 0,
+    this.contrast = 1,
+    this.saturation = 1,
+    this.transition = Transition.none,
+    this.transitionLength = const Duration(seconds: 1),
   });
 
   final String path;
@@ -34,6 +50,39 @@ class Clip {
   /// Display size of the source (after rotation). 0 when unknown (projects saved before v3).
   int width, height;
 
+  /// Playback speed (one of [speeds]); audio keeps its pitch.
+  double speed;
+
+  /// Clockwise quarter turns, 0..3.
+  int rotation;
+
+  /// Colour adjustments with FFmpeg `eq` semantics: brightness -1..1 (0 = none),
+  /// contrast and saturation multipliers (1 = none).
+  double brightness, contrast, saturation;
+
+  /// Dip after this clip; [transitionLength] is split half out of this clip, half into the next.
+  Transition transition;
+  Duration transitionLength;
+
+  /// Frame size after rotation.
+  int get outWidth => rotation.isOdd ? height : width;
+  int get outHeight => rotation.isOdd ? width : height;
+
+  bool get hasColor => brightness != 0 || contrast != 1 || saturation != 1;
+
+  /// Anything a stream copy can't reproduce.
+  bool get needsReencode =>
+      hasAudioEdits || speed != 1 || rotation != 0 || hasColor || transition != Transition.none;
+
+  /// Source span used, before speed.
+  Duration get sourceLength => end - start;
+
+  /// Source time [source] as time inside this clip on the timeline.
+  Duration toLocal(Duration source) => Duration(microseconds: ((source - start).inMicroseconds / speed).round());
+
+  /// Timeline time [local] inside this clip as source time.
+  Duration toSource(Duration local) => start + Duration(microseconds: (local.inMicroseconds * speed).round());
+
   /// Original audio gain, 0..[maxVolume].
   double volume;
   bool muted;
@@ -41,7 +90,8 @@ class Clip {
   /// Shifts the original audio against the picture; positive = audio later.
   Duration audioOffset;
 
-  Duration get length => end - start;
+  /// Length on the timeline (after speed).
+  Duration get length => Duration(microseconds: ((end - start).inMicroseconds / speed).round());
 
   bool get hasAudioEdits => volume != 1 || muted || audioOffset != Duration.zero;
 
@@ -55,12 +105,26 @@ class Clip {
         audioOffset: audioOffset,
         width: width,
         height: height,
+        speed: speed,
+        rotation: rotation,
+        brightness: brightness,
+        contrast: contrast,
+        saturation: saturation,
+        transition: transition,
+        transitionLength: transitionLength,
       );
 
   Map<String, dynamic> toJson() => {
         'path': path,
         'width': width,
         'height': height,
+        'speed': speed,
+        'rotation': rotation,
+        'brightness': brightness,
+        'contrast': contrast,
+        'saturation': saturation,
+        'transition': transition.name,
+        'transitionUs': transitionLength.inMicroseconds,
         'startUs': start.inMicroseconds,
         'endUs': end.inMicroseconds,
         'sourceUs': sourceDuration.inMicroseconds,
@@ -79,6 +143,13 @@ class Clip {
         audioOffset: _us(j['audioOffsetUs']),
         width: j['width'] as int? ?? 0,
         height: j['height'] as int? ?? 0,
+        speed: _d(j['speed'], 1),
+        rotation: j['rotation'] as int? ?? 0,
+        brightness: _d(j['brightness'], 0),
+        contrast: _d(j['contrast'], 1),
+        saturation: _d(j['saturation'], 1),
+        transition: Transition.values.asNameMap()[j['transition']] ?? Transition.none,
+        transitionLength: j['transitionUs'] == null ? const Duration(seconds: 1) : _us(j['transitionUs']),
       );
 }
 
@@ -153,7 +224,7 @@ class Project {
         audio = audio ?? [],
         overlays = overlays ?? [];
 
-  static const version = 3;
+  static const version = 4;
   final List<Clip> clips;
   final List<AudioClip> audio;
 
@@ -163,7 +234,7 @@ class Project {
   /// Output frame aspect (width / height): the first clip's; 16:9 until known.
   double get aspect {
     final c = clips.firstOrNull;
-    return c == null || c.width == 0 || c.height == 0 ? 16 / 9 : c.width / c.height;
+    return c == null || c.width == 0 || c.height == 0 ? 16 / 9 : c.outWidth / c.outHeight;
   }
 
   /// Length of the video track; also the exported length (extra audio past it is cut).
@@ -177,7 +248,7 @@ class Project {
       ].reduce((a, b) => a > b ? a : b);
 
   /// True when output differs from the sources beyond cuts, so a stream copy cannot export it.
-  bool get needsReencode => overlays.isNotEmpty || audio.isNotEmpty || clips.any((c) => c.hasAudioEdits);
+  bool get needsReencode => overlays.isNotEmpty || audio.isNotEmpty || clips.any((c) => c.needsReencode);
 
   /// Sequence time where clip [index] begins.
   Duration offsetOf(int index) => clips.take(index).fold(Duration.zero, (sum, c) => sum + c.length);
@@ -191,7 +262,8 @@ class Project {
       if (t < offset + c.length || i == clips.length - 1) {
         final local = t - offset;
         final clamped = local < Duration.zero ? Duration.zero : (local > c.length ? c.length : local);
-        return (index: i, source: c.start + clamped);
+        final src = c.toSource(clamped);
+        return (index: i, source: src > c.end ? c.end : src);
       }
       offset += c.length;
     }
@@ -251,6 +323,19 @@ class Project {
   List<int> audioLanes() => lanes([for (final a in audio) (a.at, a.until)]);
 
   List<int> overlayLanes() => lanes([for (final o in overlays) (o.from, o.to)]);
+
+  /// Colour dip strength 0..1 at sequence time [t], and its colour, from clip transitions.
+  ({double amount, Transition kind}) dipAt(Duration t) {
+    var end = Duration.zero;
+    for (final c in clips) {
+      end += c.length;
+      if (c.transition == Transition.none) continue;
+      final half = c.transitionLength.inMicroseconds / 2;
+      final d = (t - end).inMicroseconds.abs();
+      if (d < half) return (amount: 1 - d / half, kind: c.transition);
+    }
+    return (amount: 0, kind: Transition.none);
+  }
 
   /// Assigns each [start, end) span a lane so overlapping spans never share one. Returns lane per index.
   static List<int> lanes(List<(Duration, Duration)> spans) {

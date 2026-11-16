@@ -97,6 +97,11 @@ class _EditorPageState extends State<EditorPage> {
     if (text != null && text.trim().isNotEmpty) c.addText(text);
   }
 
+  Future<void> _addTitle() async {
+    final text = await _askText('Título');
+    if (text != null && text.trim().isNotEmpty) c.addTitle(text);
+  }
+
   Future<void> _editText(int i) async {
     final text = await _askText(c.project.overlays[i].text);
     if (text != null && text.trim().isNotEmpty) c.editText(i, text);
@@ -156,7 +161,7 @@ class _EditorPageState extends State<EditorPage> {
               enabled: !c.project.needsReencode,
               title: const Text('Rápido, sin pérdida'),
               subtitle: Text(c.project.needsReencode
-                  ? 'No disponible: el proyecto tiene cambios de audio.'
+                  ? 'No disponible: el proyecto tiene textos, efectos o cambios de audio.'
                   : 'Instantáneo, calidad original. El inicio se ajusta al keyframe anterior. '
                       'Todos los clips deben tener el mismo formato.'),
             ),
@@ -166,10 +171,17 @@ class _EditorPageState extends State<EditorPage> {
     );
     if (mode == null || !mounted) return;
     final base = p.basenameWithoutExtension(c.project.clips.first.path);
-    // Empty bytes: we only want the user to choose a destination; FFmpeg writes the file.
-    final uri = await FilePicker.saveFile(fileName: '${base}_editado.mp4', bytes: Uint8List(0), mimeType: 'video/mp4');
-    if (uri == null) return;
-    final out = uri.scheme == 'content' ? await FFmpegKitConfig.getSafParameterForWrite(uri.toString()) : uri.toFilePath();
+    final name = '${base}_editado.mp4';
+    final String? out;
+    if (Platform.isAndroid) {
+      // file_picker hands back only the URI path ("/document/114") on Android, which FFmpeg can't open;
+      // ffmpeg-kit's own picker returns the full content:// URI it can write through SAF.
+      final uri = await FFmpegKitConfig.selectDocumentForWrite(name, 'video/mp4');
+      out = uri == null ? null : await FFmpegKitConfig.getSafParameterForWrite(uri);
+    } else {
+      // Empty bytes: we only want the user to choose a destination; FFmpeg writes the file.
+      out = (await FilePicker.saveFile(fileName: name, bytes: Uint8List(0), mimeType: 'video/mp4'))?.toFilePath();
+    }
     if (out == null || !mounted) return;
 
     final progress = ValueNotifier<double>(0);
@@ -311,6 +323,7 @@ class _EditorPageState extends State<EditorPage> {
               _action(Icons.arrow_back, 'Mover', selVideo ? () => c.moveSelected(-1) : null),
               _action(Icons.arrow_forward, 'Mover', selVideo ? () => c.moveSelected(1) : null),
               _action(Icons.title, 'Texto', _addText),
+              _action(Icons.format_size, 'Título', _addTitle),
               _action(Icons.add_photo_alternate, 'Imagen', _addImage),
               _action(Icons.blur_on, 'Pixelar', c.addPixelate),
               _action(Icons.library_music, 'Audio', _importAudio),

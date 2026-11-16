@@ -121,6 +121,28 @@ void main() {
     expect(fitTextHeight(o, 16 / 9), greaterThan(one * 1.5));
   });
 
+  test('speed changes timeline length and source mapping; dips and fades', () {
+    final p = Project(clips: [clip('/a', 2, 6)..speed = 2, clip('/b', 0, 1)..transition = Transition.white]);
+    expect(p.duration, s(3)); // 4 s at 2x = 2 s, plus 1 s
+    expect(p.locate(s(1)), (index: 0, source: s(4)));
+    expect(p.clips[0].toLocal(s(5)), s(1.5));
+    p.clips[0]
+      ..transition = Transition.black
+      ..transitionLength = s(1);
+    expect(p.dipAt(s(2)).amount, closeTo(1, 1e-9)); // at the cut: fully black
+    expect(p.dipAt(s(2.25)).amount, closeTo(0.5, 1e-9));
+    expect(p.dipAt(s(1)).amount, 0);
+    expect(p.dipAt(s(3)).kind, Transition.white); // last clip fades out to white
+    expect(p.needsReencode, isTrue);
+
+    final o = OverlayItem(kind: OverlayKind.text, from: s(1), to: s(3), w: 0.1, h: 0.1, keys: [Keyframe(s(1), 0, 0)], fade: s(0.5));
+    expect([o.opacityAt(s(1.25)), o.opacityAt(s(2)), o.opacityAt(s(2.9))], [closeTo(0.5, 1e-9), 1, closeTo(0.2, 1e-9)]);
+    expect(atempo(4), 'atempo=2,atempo=2.0');
+    expect(atempo(0.25), 'atempo=0.5,atempo=0.5');
+    final r = Project.decode(p.encode()).clips;
+    expect([r[0].speed, r[0].transition, r[1].transition], [2.0, Transition.black, Transition.white]);
+  });
+
   test('parseProbe swaps size for rotated phone video', () {
     final i = parseProbe('{"streams":[{"codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"30000/1001",'
         '"side_data_list":[{"rotation":-90}]},{"codec_type":"audio"}],"format":{"duration":"12.5"}}');
@@ -216,6 +238,33 @@ void main() {
       }
       final orig = await detail(noisy), pix = await detail(out);
       expect(pix, lessThan(orig * 0.5), reason: 'source $orig vs pixelated $pix');
+    });
+
+    test('precise applies speed, rotation, colour and dip to black', () async {
+      final p = Project(clips: [
+        clip(a, 0, 4, 4)
+          ..speed = 2
+          ..rotation = 1
+          ..saturation = 0
+          ..transition = Transition.black
+          ..transitionLength = s(1),
+        clip(a, 0, 1, 4),
+      ]);
+      final out = '${dir.path}/fx.mp4';
+      await exportProject(p, out, ExportMode.precise);
+      final info = await probe(out);
+      expect(info.duration.inMilliseconds, closeTo(3000, 80)); // 4 s at 2x + 1 s
+      expect([info.width, info.height], [240, 320]); // first clip turned 90 degrees
+      Future<List<int>> frame(double t) async => ((await Process.run('ffmpeg', ['-v', 'error', '-ss', '$t', '-i', out,
+              '-frames:v', '1', '-vf', 'format=rgb24,scale=8:8', '-f', 'rawvideo', '-'], stdoutEncoding: null))
+          .stdout as List<int>);
+      int maxOf(List<int> v) => v.reduce((x, y) => x > y ? x : y);
+      final grey = await frame(0.5); // saturation 0: R, G, B nearly equal everywhere
+      for (var i = 0; i < grey.length; i += 3) {
+        expect((grey[i] - grey[i + 1]).abs() + (grey[i] - grey[i + 2]).abs(), lessThan(24), reason: 'pixel ${i ~/ 3}');
+      }
+      expect(maxOf(await frame(2.0)), lessThan(40)); // at the cut: black
+      expect(maxOf(await frame(2.8)), greaterThan(150)); // second clip back in colour
     });
 
     test('fast stream-copies same-format clips', () async {

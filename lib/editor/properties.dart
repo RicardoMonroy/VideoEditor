@@ -3,11 +3,22 @@ import 'package:flutter/material.dart';
 import '../model/project.dart';
 import 'editor_controller.dart';
 
-/// Audio settings of the selected clip or sound. Empty when nothing is selected.
-class Properties extends StatelessWidget {
+/// Settings of the selected clip, sound or overlay. Empty when nothing is selected.
+class Properties extends StatefulWidget {
   const Properties({super.key, required this.c, required this.onEditText});
   final EditorController c;
   final void Function(int index) onEditText;
+
+  @override
+  State<Properties> createState() => _PropertiesState();
+}
+
+enum _ClipTab { audio, speed, color, transition }
+
+class _PropertiesState extends State<Properties> {
+  EditorController get c => widget.c;
+  void onEditText(int i) => widget.onEditText(i);
+  _ClipTab _tab = _ClipTab.audio;
 
   static const _textColors = [0xFFFFFFFF, 0xFF000000, 0xFFFFEB3B, 0xFFF44336, 0xFF00E5FF, 0xFF76FF03];
   static const _backgrounds = [0x00000000, 0x99000000, 0xCCFFFFFF, 0xFFFFEB3B];
@@ -22,14 +33,59 @@ class Properties extends StatelessWidget {
     if (oi != null) return _overlay(oi);
     if (vi != null) {
       final clip = c.project.clips[vi];
-      return _panel([
-        IconButton(
-          tooltip: clip.muted ? 'Activar sonido' : 'Silenciar audio original',
-          icon: Icon(clip.muted ? Icons.volume_off : Icons.volume_up),
-          onPressed: () => c.change((p) => p.clips[vi].muted = !p.clips[vi].muted),
+      return Column(mainAxisSize: MainAxisSize.min, children: [
+        SegmentedButton<_ClipTab>(
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: _ClipTab.audio, icon: Icon(Icons.volume_up), label: Text('Audio')),
+            ButtonSegment(value: _ClipTab.speed, icon: Icon(Icons.speed), label: Text('Velocidad')),
+            ButtonSegment(value: _ClipTab.color, icon: Icon(Icons.palette), label: Text('Color')),
+            ButtonSegment(value: _ClipTab.transition, icon: Icon(Icons.gradient), label: Text('Transición')),
+          ],
+          selected: {_tab},
+          onSelectionChanged: (v) => setState(() => _tab = v.single),
         ),
-        _volume(clip.volume, (v) => c.project.clips[vi].volume = v, enabled: !clip.muted),
-        _nudge('Desfase audio', clip.audioOffset, (d) => c.change((p) => p.clips[vi].audioOffset += d), signed: true),
+        switch (_tab) {
+          _ClipTab.audio => _panel([
+              IconButton(
+                tooltip: clip.muted ? 'Activar sonido' : 'Silenciar audio original',
+                icon: Icon(clip.muted ? Icons.volume_off : Icons.volume_up),
+                onPressed: () => c.change((p) => p.clips[vi].muted = !p.clips[vi].muted),
+              ),
+              _volume(clip.volume, (v) => c.project.clips[vi].volume = v, enabled: !clip.muted),
+              _nudge('Desfase audio', clip.audioOffset, (d) => c.change((p) => p.clips[vi].audioOffset += d), signed: true),
+            ]),
+          _ClipTab.speed => _panel([
+              _choices<double>(speeds, clip.speed, (v) => '${v}x', (v) => c.change((p) => p.clips[vi].speed = v)),
+              FilledButton.tonalIcon(
+                onPressed: () => c.change((p) => p.clips[vi].rotation = (p.clips[vi].rotation + 1) % 4),
+                icon: const Icon(Icons.rotate_right),
+                label: Text('Rotar (${clip.rotation * 90}°)'),
+              ),
+            ]),
+          _ClipTab.color => _panel([
+              _slider('Brillo', clip.brightness, -0.5, 0.5, (v) => clip.brightness = v),
+              _slider('Contraste', clip.contrast, 0.5, 2, (v) => clip.contrast = v),
+              _slider('Saturación', clip.saturation, 0, 2, (v) => clip.saturation = v),
+              TextButton(onPressed: () => c.change((p) => p.clips[vi].saturation = 0), child: const Text('Blanco y negro')),
+              TextButton(
+                onPressed: () => c.change((p) => p.clips[vi]
+                  ..brightness = 0
+                  ..contrast = 1
+                  ..saturation = 1),
+                child: const Text('Restablecer'),
+              ),
+            ]),
+          _ClipTab.transition => _panel([
+              Text(vi == c.project.clips.length - 1 ? 'Al final del video:' : 'Hacia el siguiente clip:'),
+              _choices<Transition>(Transition.values, clip.transition,
+                  (v) => switch (v) { Transition.none => 'Corte', Transition.black => 'Fundido negro', Transition.white => 'Fundido blanco' },
+                  (v) => c.change((p) => p.clips[vi].transition = v)),
+              if (clip.transition != Transition.none)
+                _choices<Duration>(const [Duration(milliseconds: 500), Duration(seconds: 1), Duration(seconds: 2)], clip.transitionLength,
+                    (v) => '${v.inMilliseconds / 1000} s', (v) => c.change((p) => p.clips[vi].transitionLength = v)),
+            ]),
+        },
       ]);
     }
     if (ai != null) {
@@ -61,6 +117,12 @@ class Properties extends StatelessWidget {
         _swatches(_backgrounds, o.background, (v) => c.change((p) => p.overlays[i].background = v), label: 'Fondo'),
       ],
       if (o.kind == OverlayKind.pixelate) _slider('Bloque', o.block, 0.01, 0.1, (v) => o.block = v),
+      if (o.kind != OverlayKind.pixelate)
+        Row(mainAxisSize: MainAxisSize.min, children: [
+          const Text('Aparecer/desvanecer '),
+          _choices<Duration>(const [Duration.zero, Duration(milliseconds: 300), Duration(milliseconds: 700)], o.fade,
+              (v) => v == Duration.zero ? 'No' : '${v.inMilliseconds / 1000} s', (v) => c.change((p) => p.overlays[i].fade = v)),
+        ]),
       Row(mainAxisSize: MainAxisSize.min, children: [
         Switch(value: o.animated, onChanged: (v) => c.change((p) => p.overlays[i].animated = v)),
         const Text('Seguir movimiento'),
@@ -71,6 +133,13 @@ class Properties extends StatelessWidget {
         TextButton.icon(onPressed: () => c.removeKeyframeHere(i), icon: const Icon(Icons.close), label: const Text('Quitar keyframe')),
     ]);
   }
+
+  Widget _choices<T>(List<T> values, T current, String Function(T) label, void Function(T) pick) => Wrap(
+        spacing: 4,
+        children: [
+          for (final v in values) ChoiceChip(label: Text(label(v)), selected: v == current, onSelected: (_) => pick(v)),
+        ],
+      );
 
   Widget _slider(String label, double value, double min, double max, void Function(double) set) => SizedBox(
         width: 260,

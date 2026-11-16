@@ -66,7 +66,7 @@ class EditorController extends ChangeNotifier {
     }
     final pos = project.locate(t);
     if (pos == null) return;
-    position = project.offsetOf(pos.index) + (pos.source - project.clips[pos.index].start);
+    position = project.offsetOf(pos.index) + project.clips[pos.index].toLocal(pos.source);
     notifyListeners();
     await _show(pos.index, pos.source);
     final next = _pendingSeek;
@@ -93,11 +93,19 @@ class EditorController extends ChangeNotifier {
     }
   }
 
-  void _applyClipAudio() {
+  /// Clip shown in the preview (colour adjustments are drawn by the preview widget).
+  Clip? get currentClip {
     final i = _loadedIndex;
-    if (i == null || i >= project.clips.length) return;
-    final c = project.clips[i];
+    return i == null || i >= project.clips.length ? null : project.clips[i];
+  }
+
+  /// Pushes the loaded clip's volume, sync and speed to the player.
+  /// Rotation is drawn by the preview widget: mpv's video-rotate aborts media_kit's software renderer.
+  void _applyClipAudio() {
+    final c = currentClip;
+    if (c == null) return;
     unawaited(player.setVolume(recording || c.muted ? 0 : c.volume * 100));
+    unawaited(player.setRate(c.speed));
     final native = player.platform;
     if (native is NativePlayer) {
       unawaited(native.setProperty('audio-delay', (c.audioOffset.inMicroseconds / 1e6).toString()));
@@ -148,7 +156,7 @@ class EditorController extends ChangeNotifier {
       return;
     }
     final clamped = pos < c.start ? c.start : (pos > c.end ? c.end : pos);
-    position = project.offsetOf(i) + (clamped - c.start);
+    position = project.offsetOf(i) + c.toLocal(clamped);
     if (recording && position >= project.duration - const Duration(milliseconds: 60)) unawaited(stopRecording());
     _syncAudio();
     notifyListeners();
@@ -314,6 +322,26 @@ class EditorController extends ChangeNotifier {
         kind: OverlayKind.image, from: r.from, to: r.to, w: w, h: h, keys: [Keyframe(r.from, (1 - w) / 2, (1 - h) / 2)], path: path));
   }
 
+  /// Big centered title that fades in and out.
+  int addTitle(String text) {
+    final r = _newRange();
+    final o = OverlayItem(
+      kind: OverlayKind.text,
+      from: r.from,
+      to: r.to,
+      w: 0.8,
+      h: 0.2,
+      keys: [Keyframe(r.from, 0.1, 0.4)],
+      text: text,
+      fontSize: 0.11,
+      background: 0x00000000,
+      fade: const Duration(milliseconds: 700),
+    );
+    o.setSize(o.w, fitTextHeight(o, project.aspect));
+    o.setPos(r.from, 0.1, (1 - o.h) / 2);
+    return _addOverlay(o);
+  }
+
   int addPixelate() {
     final r = _newRange();
     return _addOverlay(
@@ -446,7 +474,7 @@ class EditorController extends ChangeNotifier {
 
   void dragStart(int index, Duration delta) {
     final c = project.clips[index];
-    project.setStart(index, c.start + delta);
+    project.setStart(index, c.start + delta * c.speed); // drag is in timeline time
     position = project.offsetOf(index);
     notifyListeners();
     unawaited(_showCoalesced(index, c.start));
@@ -454,7 +482,7 @@ class EditorController extends ChangeNotifier {
 
   void dragEnd(int index, Duration delta) {
     final c = project.clips[index];
-    project.setEnd(index, c.end + delta);
+    project.setEnd(index, c.end + delta * c.speed);
     position = project.offsetOf(index) + c.length;
     notifyListeners();
     // Show the last frame kept, not the first one dropped.

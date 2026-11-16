@@ -44,8 +44,21 @@ class _PreviewState extends State<Preview> {
           aspectRatio: c.project.aspect,
           child: LayoutBuilder(builder: (context, box) {
             final size = box.biggest;
+            final clip = c.currentClip;
+            final dip = c.project.dipAt(c.position);
+            Widget video = Video(controller: widget.video, controls: NoVideoControls);
+            if (clip != null && clip.hasColor) video = ColorFiltered(colorFilter: eqMatrix(clip), child: video);
+            // Swapped constraints + contain-fit, then turned: same result as export's transpose + letterbox.
+            if (clip != null && clip.rotation % 4 != 0) video = RotatedBox(quarterTurns: clip.rotation % 4, child: video);
             return Stack(children: [
-              Positioned.fill(child: Video(controller: widget.video, controls: NoVideoControls)),
+              Positioned.fill(child: video),
+              // Transition dips sit under overlays, as in export (fades are applied per clip before overlays).
+              if (dip.amount > 0)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: ColoredBox(color: (dip.kind == Transition.white ? Colors.white : Colors.black).withValues(alpha: dip.amount)),
+                  ),
+                ),
               for (var i = 0; i < c.project.overlays.length; i++)
                 if (c.project.overlays[i].activeAt(c.position) || c.selectedOverlay == i) _box(i, size),
             ]);
@@ -69,7 +82,7 @@ class _PreviewState extends State<Preview> {
       height: h,
       child: Opacity(
         // Selected but outside its time range: show faintly so it can still be placed.
-        opacity: o.activeAt(c.position) ? 1 : 0.35,
+        opacity: o.activeAt(c.position) ? o.opacityAt(c.position) : 0.35,
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTap: () => c.selectOverlay(sel ? null : i),
@@ -143,4 +156,20 @@ class _TextBoxPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_TextBoxPainter old) => old._key != _key;
+}
+
+/// FFmpeg `eq` (brightness/contrast on luma, saturation on chroma) as an RGB colour matrix,
+/// so the preview matches the export: RGB' = s*RGB + ((c - s)*Y + 0.5*(1 - c) + b), Y = BT.601 luma.
+ColorFilter eqMatrix(Clip c) {
+  const l = [0.299, 0.587, 0.114];
+  final s = c.saturation, k = c.contrast - c.saturation;
+  final off = (0.5 * (1 - c.contrast) + c.brightness) * 255;
+  return ColorFilter.matrix([
+    for (var row = 0; row < 3; row++) ...[
+      for (var col = 0; col < 3; col++) (row == col ? s : 0) + k * l[col],
+      0,
+      off,
+    ],
+    0, 0, 0, 1, 0,
+  ]);
 }

@@ -29,6 +29,7 @@ class OverlayItem {
     this.background = 0x99000000,
     this.path,
     this.block = 0.03,
+    this.fade = Duration.zero,
   }) : keys = keys..sort((a, b) => a.t.compareTo(b.t));
 
   final OverlayKind kind;
@@ -57,7 +58,17 @@ class OverlayItem {
   /// Pixel block size as a fraction of output height.
   double block;
 
+  /// Fade in at [from] and out at [to] (text and images).
+  Duration fade;
+
   Duration get length => to - from;
+
+  /// Opacity at [t] from [fade]; 1 when not fading.
+  double opacityAt(Duration t) {
+    if (fade <= Duration.zero) return 1;
+    final f = fade.inMicroseconds.toDouble();
+    return [(t - from).inMicroseconds / f, (to - t).inMicroseconds / f, 1.0].reduce((a, b) => a < b ? a : b).clamp(0, 1);
+  }
 
   bool activeAt(Duration t) => t >= from && t < to;
 
@@ -138,6 +149,7 @@ class OverlayItem {
         'background': background,
         'path': path,
         'block': block,
+        'fadeUs': fade.inMicroseconds,
       };
 
   factory OverlayItem.fromJson(Map<String, dynamic> j) => OverlayItem(
@@ -154,5 +166,6 @@ class OverlayItem {
         background: j['background'] as int? ?? 0x99000000,
         path: j['path'] as String?,
         block: (j['block'] as num?)?.toDouble() ?? 0.03,
+        fade: Duration(microseconds: j['fadeUs'] as int? ?? 0),
       );
 }

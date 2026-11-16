@@ -17,8 +17,11 @@ enum ExportMode {
 /// Extra sounds are mixed over the clips' own audio; anything past the video end is cut.
 /// [textPngs] maps overlay index to a pre-rendered PNG of that text box at output size.
 List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, String> textPngs = const {}}) {
-  final w = info.first.width.isEven ? info.first.width : info.first.width + 1;
-  final h = info.first.height.isEven ? info.first.height : info.first.height + 1;
+  // Output frame = first clip after its user rotation.
+  final turned = p.clips.first.rotation.isOdd;
+  final w0 = turned ? info.first.height : info.first.width, h0 = turned ? info.first.width : info.first.height;
+  final w = w0.isEven ? w0 : w0 + 1;
+  final h = h0.isEven ? h0 : h0 + 1;
   final fps = info.first.fps.toStringAsFixed(3);
   final args = <String>[];
   final filters = <String>[];
@@ -31,27 +34,43 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, 
 
   for (var i = 0; i < p.clips.length; i++) {
     final c = p.clips[i];
-    final len = _sec(c.length);
+    final len = _sec(c.length); // on the timeline, after speed
+    final srcLen = _sec(c.sourceLength);
+    // Transition halves: out of this clip, and into it from the previous one.
+    final prev = i > 0 ? p.clips[i - 1] : null;
+    final outHalf = c.transition == Transition.none ? null : c.transitionLength * 0.5;
+    final inHalf = prev == null || prev.transition == Transition.none ? null : prev.transitionLength * 0.5;
     // Input seeking with re-encode is frame-accurate and avoids decoding the skipped part.
-    final v = addInput(['-ss', _sec(c.start), '-t', len, '-i', c.path]);
-    filters.add('[$v:v]scale=$w:$h:force_original_aspect_ratio=decrease,'
-        'pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$fps,format=yuv420p[v$i]');
+    final v = addInput(['-ss', _sec(c.start), '-t', srcLen, '-i', c.path]);
+    final vf = StringBuffer('[$v:v]');
+    vf.write(switch (c.rotation % 4) { 1 => 'transpose=1,', 2 => 'hflip,vflip,', 3 => 'transpose=2,', _ => '' });
+    if (c.speed != 1) vf.write('setpts=(PTS-STARTPTS)/${c.speed},');
+    vf.write('scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$fps');
+    if (c.hasColor) vf.write(',eq=brightness=${c.brightness.toStringAsFixed(3)}:contrast=${c.contrast.toStringAsFixed(3)}:saturation=${c.saturation.toStringAsFixed(3)}');
+    if (inHalf != null) vf.write(',fade=t=in:st=0:d=${_sec(inHalf)}:color=${prev!.transition.name}');
+    if (outHalf != null) vf.write(',fade=t=out:st=${_sec(c.length - outHalf)}:d=${_sec(outHalf)}:color=${c.transition.name}');
+    vf.write(',format=yuv420p[v$i]');
+    filters.add(vf.toString());
 
     final silent = !info[i].hasAudio || c.muted || c.volume == 0;
     String audio;
     if (silent) {
       // concat needs an audio stream per segment; give silent clips a silent track.
-      audio = '[${addInput(['-f', 'lavfi', '-t', len, '-i', 'anullsrc=r=48000:cl=stereo'])}:a]';
+      audio = '[${addInput(['-f', 'lavfi', '-t', srcLen, '-i', 'anullsrc=r=48000:cl=stereo'])}:a]';
     } else if (c.audioOffset == Duration.zero) {
       audio = '[$v:a]';
     } else {
       // Audio at clip time t comes from source t - offset; pad with silence if that is before 0.
       final from = c.start - c.audioOffset;
-      final a = addInput(['-ss', _sec(from < Duration.zero ? Duration.zero : from), '-t', len, '-i', c.path]);
+      final a = addInput(['-ss', _sec(from < Duration.zero ? Duration.zero : from), '-t', srcLen, '-i', c.path]);
       audio = from < Duration.zero ? '[$a:a]adelay=${-from.inMilliseconds}:all=1,' : '[$a:a]';
     }
-    filters.add('${audio}aresample=48000,aformat=channel_layouts=stereo,'
-        'volume=${c.volume.toStringAsFixed(3)},apad,atrim=0:$len,asetpts=PTS-STARTPTS[a$i]');
+    final af = StringBuffer('${audio}aresample=48000,aformat=channel_layouts=stereo,');
+    if (c.speed != 1) af.write('${atempo(c.speed)},');
+    af.write('volume=${c.volume.toStringAsFixed(3)},apad,atrim=0:$len,asetpts=PTS-STARTPTS');
+    if (inHalf != null) af.write(',afade=t=in:st=0:d=${_sec(inHalf)}');
+    if (outHalf != null) af.write(',afade=t=out:st=${_sec(c.length - outHalf)}:d=${_sec(outHalf)}');
+    filters.add('$af[a$i]');
     concatIn.write('[v$i][a$i]');
   }
   final mix = p.audio.isNotEmpty;
@@ -76,9 +95,19 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, 
       case OverlayKind.image:
         final src = o.kind == OverlayKind.text ? textPngs[k] : o.path;
         if (src == null) throw ArgumentError('Overlay $k has no image to draw');
-        // A single still input: overlay repeats its last frame (eof_action=repeat) for the whole range.
-        final n = addInput(['-i', src]);
-        filters.add('[$n:v]format=rgba,scale=w=$ow:h=$oh[i$k];'
+        final String fade;
+        final int n;
+        if (o.fade > Duration.zero) {
+          // Fading needs frames over time: loop the still up to the overlay's end, then fade its alpha.
+          n = addInput(['-loop', '1', '-framerate', fps, '-t', _sec(o.to), '-i', src]);
+          fade = ',fade=t=in:st=${_sec(o.from)}:d=${_sec(o.fade)}:alpha=1'
+              ',fade=t=out:st=${_sec(o.to - o.fade)}:d=${_sec(o.fade)}:alpha=1';
+        } else {
+          // A single still input: overlay repeats its last frame (eof_action=repeat) for the whole range.
+          n = addInput(['-i', src]);
+          fade = '';
+        }
+        filters.add('[$n:v]format=rgba,scale=w=$ow:h=$oh$fade[i$k];'
             "[$cur][i$k]overlay=x='$x':y='$y':$enable[$next]");
     }
   }
@@ -108,7 +137,7 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, 
     '-map', '[v]', '-map', '[a]',
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
     '-c:a', 'aac', '-b:a', '192k',
-    '-movflags', '+faststart',
+    ..._faststart(out),
     out,
   ];
 }
@@ -126,6 +155,27 @@ String posExpr(OverlayItem o, double Function(Keyframe) px) {
   }
   return k.length == 1 ? e : 'if(lt(t,${_sec(k.first.t)}),${v(k.first)},$e)';
 }
+
+/// atempo only takes 0.5..2 per instance on older FFmpeg builds; chain it for 0.25x / 4x.
+String atempo(double speed) {
+  final parts = <String>[];
+  var s = speed;
+  while (s > 2) {
+    parts.add('atempo=2');
+    s /= 2;
+  }
+  while (s < 0.5) {
+    parts.add('atempo=0.5');
+    s /= 0.5;
+  }
+  parts.add('atempo=$s');
+  return parts.join(',');
+}
+
+/// Moves the MP4 index to the front for quick start, except on Android SAF outputs (`saf:`):
+/// faststart re-opens the output for a second pass, which a SAF descriptor can't do,
+/// leaving a file with no index at all.
+List<String> _faststart(String out) => out.startsWith('saf:') ? const [] : const ['-movflags', '+faststart'];
 
 String _sec(Duration d) => (d.inMicroseconds / 1e6).toStringAsFixed(6);
 
@@ -159,7 +209,7 @@ Future<void> exportProject(Project p, String out, ExportMode mode,
       list.writeln("file '${seg.replaceAll("'", r"'\''")}'");
     }
     final listFile = File('${tmp.path}/list.txt')..writeAsStringSync(list.toString());
-    await runFfmpeg(['-f', 'concat', '-safe', '0', '-i', listFile.path, '-c', 'copy', '-movflags', '+faststart', out]);
+    await runFfmpeg(['-f', 'concat', '-safe', '0', '-i', listFile.path, '-c', 'copy', ..._faststart(out), out]);
   } finally {
     await tmp.delete(recursive: true);
   }

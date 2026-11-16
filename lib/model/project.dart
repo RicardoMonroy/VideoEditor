@@ -1,8 +1,10 @@
 import 'dart:convert';
 
 import 'overlay.dart';
+import 'subtitles.dart';
 
 export 'overlay.dart';
+export 'subtitles.dart';
 
 /// Shortest clip a trim or split may leave behind.
 const minClipLength = Duration(milliseconds: 100);
@@ -219,12 +221,42 @@ typedef ClipPos = ({int index, Duration source});
 /// Editable project, saved as `.vproj` JSON. Media is referenced by path, never copied.
 /// The main track is magnetic: clips play back to back with no gaps.
 class Project {
-  Project({List<Clip>? clips, List<AudioClip>? audio, List<OverlayItem>? overlays})
+  Project({List<Clip>? clips, List<AudioClip>? audio, List<OverlayItem>? overlays, List<Subtitle>? subtitles})
       : clips = clips ?? [],
         audio = audio ?? [],
-        overlays = overlays ?? [];
+        overlays = overlays ?? [],
+        subtitles = subtitles ?? [];
 
-  static const version = 4;
+  static const version = 5;
+
+  final List<Subtitle> subtitles;
+
+  /// Subtitle style shared by all lines: font size (fraction of output height),
+  /// colours, and the bottom edge of the box (fraction of height from the top).
+  double subFontSize = 0.05;
+  int subColor = 0xFFFFFFFF;
+  int subBackground = 0x99000000;
+  double subBottom = 0.94;
+
+  /// A drawable text box for [s] with the subtitle style, full width, sitting on [subBottom].
+  /// [fit] measures the wrapped text height (normalized) for a box of the given width.
+  OverlayItem subtitleBox(Subtitle s, double Function(OverlayItem) fit) {
+    final o = OverlayItem(
+      kind: OverlayKind.text,
+      from: s.from,
+      to: s.to,
+      w: 0.9,
+      h: 0.1,
+      keys: [Keyframe(s.from, 0.05, 0)],
+      text: s.text,
+      fontSize: subFontSize,
+      color: subColor,
+      background: subBackground,
+    );
+    o.h = fit(o).clamp(0.02, subBottom);
+    o.keys.first.y = subBottom - o.h;
+    return o;
+  }
   final List<Clip> clips;
   final List<AudioClip> audio;
 
@@ -245,10 +277,11 @@ class Project {
         duration,
         for (final a in audio) a.until,
         for (final o in overlays) o.to,
+        for (final s in subtitles) s.to,
       ].reduce((a, b) => a > b ? a : b);
 
   /// True when output differs from the sources beyond cuts, so a stream copy cannot export it.
-  bool get needsReencode => overlays.isNotEmpty || audio.isNotEmpty || clips.any((c) => c.needsReencode);
+  bool get needsReencode => overlays.isNotEmpty || subtitles.isNotEmpty || audio.isNotEmpty || clips.any((c) => c.needsReencode);
 
   /// Sequence time where clip [index] begins.
   Duration offsetOf(int index) => clips.take(index).fold(Duration.zero, (sum, c) => sum + c.length);
@@ -372,6 +405,8 @@ class Project {
         'clips': clips.map((c) => c.toJson()).toList(),
         'audio': audio.map((a) => a.toJson()).toList(),
         'overlays': overlays.map((o) => o.toJson()).toList(),
+        'subtitles': subtitles.map((s) => s.toJson()).toList(),
+        'subStyle': {'fontSize': subFontSize, 'color': subColor, 'background': subBackground, 'bottom': subBottom},
       };
 
   factory Project.fromJson(Map<String, dynamic> j) {
@@ -379,11 +414,21 @@ class Project {
     if (v is! int || v < 1 || v > version) {
       throw FormatException('Unsupported project version: ${j['version']}');
     }
-    return Project(
+    final p = Project(
       clips: (j['clips'] as List).map((c) => Clip.fromJson(c as Map<String, dynamic>)).toList(),
       audio: ((j['audio'] as List?) ?? []).map((a) => AudioClip.fromJson(a as Map<String, dynamic>)).toList(),
       overlays: ((j['overlays'] as List?) ?? []).map((o) => OverlayItem.fromJson(o as Map<String, dynamic>)).toList(),
+      subtitles: ((j['subtitles'] as List?) ?? []).map((s) => Subtitle.fromJson(s as Map<String, dynamic>)).toList(),
     );
+    final st = j['subStyle'] as Map<String, dynamic>?;
+    if (st != null) {
+      p
+        ..subFontSize = _d(st['fontSize'], 0.05)
+        ..subColor = st['color'] as int? ?? 0xFFFFFFFF
+        ..subBackground = st['background'] as int? ?? 0x99000000
+        ..subBottom = _d(st['bottom'], 0.94);
+    }
+    return p;
   }
 
   String encode() => const JsonEncoder.withIndent('  ').convert(toJson());

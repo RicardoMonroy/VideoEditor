@@ -83,11 +83,13 @@ class TimelineState extends State<Timeline> {
           final laneCount = lanes.isEmpty ? 0 : lanes.reduce((a, b) => a > b ? a : b) + 1;
           final oLanes = c.project.overlayLanes();
           final oLaneCount = oLanes.isEmpty ? 0 : oLanes.reduce((a, b) => a > b ? a : b) + 1;
+          final sLanes = Project.lanes([for (final s in c.project.subtitles) (s.from, s.to)]);
+          final sLaneCount = sLanes.isEmpty ? 0 : sLanes.reduce((a, b) => a > b ? a : b) + 1;
           final contentW = c.project.extent.inMicroseconds / 1e6 * pps + 2 * half;
           double x(Duration t) => half + t.inMicroseconds / 1e6 * pps;
           double wd(Duration d) => d.inMicroseconds / 1e6 * pps;
           return SizedBox(
-            height: heightFor(laneCount + oLaneCount),
+            height: heightFor(laneCount + oLaneCount + sLaneCount),
             child: Stack(
               alignment: Alignment.center,
               children: [
@@ -114,6 +116,21 @@ class TimelineState extends State<Timeline> {
                                     width: wd(c.project.overlays[i].length),
                                     height: laneH,
                                     child: _overlay(i, scheme),
+                                  ),
+                              ]),
+                            ),
+                          if (sLaneCount > 0)
+                            SizedBox(
+                              width: contentW,
+                              height: sLaneCount * (laneH + gap),
+                              child: Stack(children: [
+                                for (var i = 0; i < c.project.subtitles.length; i++)
+                                  Positioned(
+                                    left: x(c.project.subtitles[i].from),
+                                    top: sLanes[i] * (laneH + gap),
+                                    width: wd(c.project.subtitles[i].length),
+                                    height: laneH,
+                                    child: _subtitle(i, scheme),
                                   ),
                               ]),
                             ),
@@ -201,6 +218,31 @@ class TimelineState extends State<Timeline> {
       child: FutureBuilder<Float32List>(
         future: Waveform.of(a.path),
         builder: (context, s) => CustomPaint(painter: _WavePainter(s.data, a, scheme.onTertiaryContainer)),
+      ),
+    );
+  }
+
+  Widget _subtitle(int i, ColorScheme scheme) {
+    final c = widget.c;
+    final s = c.project.subtitles[i];
+    final sel = c.selectedSubtitle == i;
+    return _bar(
+      sel: sel,
+      scheme: scheme,
+      color: scheme.surfaceContainerHighest,
+      onTap: () => c.selectSubtitle(sel ? null : i),
+      onMove: (d) => c.dragSubtitleMove(i, d),
+      onStart: (d) => c.dragSubtitleFrom(i, d),
+      onEnd: (d) => c.dragSubtitleTo(i, d),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: handleW + 2),
+        child: Row(children: [
+          Icon(Icons.subtitles, size: 16, color: scheme.onSurface),
+          const SizedBox(width: 4),
+          Expanded(
+            child: Text(s.text.replaceAll('\n', ' '), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+          ),
+        ]),
       ),
     );
   }

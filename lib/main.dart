@@ -142,23 +142,92 @@ class _EditorPageState extends State<EditorPage> {
     if (uri != null) _toast('Proyecto guardado');
   }
 
+  /// Asks where to save a file FFmpeg will write. Returns an FFmpeg output path, or null if cancelled.
+  Future<String?> _pickDestination(String name, String mime) async {
+    if (Platform.isAndroid) {
+      // file_picker hands back only the URI path ("/document/114") on Android, which FFmpeg can't open;
+      // ffmpeg-kit's own picker returns the full content:// URI it can write through SAF.
+      final uri = await FFmpegKitConfig.selectDocumentForWrite(name, mime);
+      return uri == null ? null : FFmpegKitConfig.getSafParameterForWrite(uri);
+    }
+    // Empty bytes: we only want the user to choose a destination; FFmpeg writes the file.
+    return (await FilePicker.saveFile(fileName: name, bytes: Uint8List(0), mimeType: mime))?.toFilePath();
+  }
+
+  String get _baseName => p.basenameWithoutExtension(c.project.clips.first.path);
+
+  /// Text boxes and subtitles are drawn by Flutter (same code as the preview) as PNGs in [dir],
+  /// then composited by FFmpeg at output size.
+  Future<({Map<int, String> texts, List<({String png, Duration from, Duration to})> subs})> _renderAssets(Directory dir) async {
+    final pr = c.project, first = pr.clips.first;
+    final fw = (first.outWidth / 2).ceil() * 2, fh = (first.outHeight / 2).ceil() * 2;
+    final texts = <int, String>{};
+    for (var i = 0; i < pr.overlays.length; i++) {
+      if (pr.overlays[i].kind != OverlayKind.text) continue;
+      final f = File('${dir.path}/t$i.png');
+      await f.writeAsBytes(await renderTextPng(pr.overlays[i], fw, fh));
+      texts[i] = f.path;
+    }
+    final subs = <({String png, Duration from, Duration to})>[];
+    final sorted = [...pr.subtitles]..sort((a, b) => a.from.compareTo(b.from));
+    for (var i = 0; i < sorted.length; i++) {
+      final f = File('${dir.path}/s$i.png');
+      await f.writeAsBytes(await renderSubtitlePng(pr, sorted[i], fw, fh));
+      subs.add((png: f.path, from: sorted[i].from, to: sorted[i].to));
+    }
+    return (texts: texts, subs: subs);
+  }
+
+  /// Shows a blocking progress dialog while [job] runs; closes it and toasts the outcome.
+  Future<void> _runWithProgress(String title, Future<void> Function(ValueNotifier<double>) job, String ok, String fail) async {
+    final progress = ValueNotifier<double>(0);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: ValueListenableBuilder(
+          valueListenable: progress,
+          builder: (context, v, _) => Column(mainAxisSize: MainAxisSize.min, children: [
+            LinearProgressIndicator(value: v > 0 ? v : null),
+            const SizedBox(height: 8),
+            Text(v > 0 ? '${(v * 100).round()} %' : 'Preparando…'),
+          ]),
+        ),
+      ),
+    );
+    try {
+      await job(progress);
+      if (mounted) Navigator.pop(context);
+      _toast(ok);
+    } catch (e) {
+      if (mounted) Navigator.pop(context);
+      debugPrint('$e');
+      _toast(fail);
+    }
+  }
+
   Future<void> _export() async {
-    final mode = await showDialog<ExportMode>(
+    final choice = await showDialog<(ExportMode, Preset)>(
       context: context,
       builder: (context) => SimpleDialog(
-        title: const Text('Exportar MP4'),
+        title: const Text('Exportar'),
         children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, ExportMode.precise),
-            child: const ListTile(
-              title: Text('Preciso'),
-              subtitle: Text('Corte exacto al frame. Une videos de cualquier formato. Tarda más.'),
+          for (final pr in Preset.values)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, (ExportMode.precise, pr)),
+              child: ListTile(
+                leading: Icon(pr.audioOnly ? Icons.audiotrack : Icons.movie),
+                title: Text(pr.label),
+                subtitle: Text(pr.detail),
+              ),
             ),
-          ),
+          const Divider(),
           SimpleDialogOption(
-            onPressed: c.project.needsReencode ? null : () => Navigator.pop(context, ExportMode.fast),
+            onPressed: c.project.needsReencode ? null : () => Navigator.pop(context, (ExportMode.fast, Preset.original)),
             child: ListTile(
               enabled: !c.project.needsReencode,
+              leading: const Icon(Icons.bolt),
               title: const Text('Rápido, sin pérdida'),
               subtitle: Text(c.project.needsReencode
                   ? 'No disponible: el proyecto tiene textos, efectos o cambios de audio.'
@@ -169,61 +238,100 @@ class _EditorPageState extends State<EditorPage> {
         ],
       ),
     );
-    if (mode == null || !mounted) return;
-    final base = p.basenameWithoutExtension(c.project.clips.first.path);
-    final name = '${base}_editado.mp4';
-    final String? out;
-    if (Platform.isAndroid) {
-      // file_picker hands back only the URI path ("/document/114") on Android, which FFmpeg can't open;
-      // ffmpeg-kit's own picker returns the full content:// URI it can write through SAF.
-      final uri = await FFmpegKitConfig.selectDocumentForWrite(name, 'video/mp4');
-      out = uri == null ? null : await FFmpegKitConfig.getSafParameterForWrite(uri);
-    } else {
-      // Empty bytes: we only want the user to choose a destination; FFmpeg writes the file.
-      out = (await FilePicker.saveFile(fileName: name, bytes: Uint8List(0), mimeType: 'video/mp4'))?.toFilePath();
-    }
+    if (choice == null || !mounted) return;
+    final (mode, preset) = choice;
+    final out = await _pickDestination('${_baseName}_editado.${preset.extension}', preset.audioOnly ? 'audio/mpeg' : 'video/mp4');
     if (out == null || !mounted) return;
-
-    final progress = ValueNotifier<double>(0);
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('Exportando…'),
-        content: ValueListenableBuilder(
-          valueListenable: progress,
-          builder: (context, v, _) => Column(mainAxisSize: MainAxisSize.min, children: [
-            LinearProgressIndicator(value: v),
-            const SizedBox(height: 8),
-            Text('${(v * 100).round()} %'),
-          ]),
-        ),
-      ),
+    await _runWithProgress(
+      'Exportando…',
+      (progress) async {
+        final dir = await Directory.systemTemp.createTemp('vassets');
+        try {
+          final a = await _renderAssets(dir);
+          await exportProject(c.project, out, mode,
+              onProgress: (v) => progress.value = v, textPngs: a.texts, subtitles: a.subs, preset: preset);
+        } finally {
+          await dir.delete(recursive: true);
+        }
+      },
+      preset.audioOnly ? 'Audio exportado' : 'Video exportado',
+      mode == ExportMode.fast
+          ? 'Falló la exportación rápida. Si los clips tienen formatos distintos usa otra opción.'
+          : 'Falló la exportación. Revisa el registro.',
     );
-    final tmp = await Directory.systemTemp.createTemp('vtext');
-    try {
-      // Text boxes are drawn by Flutter (same code as the preview) and composited by FFmpeg.
-      final first = c.project.clips.first;
-      final fw = (first.width / 2).ceil() * 2, fh = (first.height / 2).ceil() * 2;
-      final pngs = <int, String>{};
-      for (var i = 0; i < c.project.overlays.length; i++) {
-        if (c.project.overlays[i].kind != OverlayKind.text) continue;
-        final f = File('${tmp.path}/t$i.png');
-        await f.writeAsBytes(await renderTextPng(c.project.overlays[i], fw, fh));
-        pngs[i] = f.path;
+  }
+
+  /// Saves the frame under the playhead, with every effect applied, as a PNG.
+  Future<void> _exportFrame() async {
+    final t = c.position;
+    final ms = t.inMilliseconds;
+    final stamp = '${ms ~/ 60000}m${(ms ~/ 1000 % 60).toString().padLeft(2, '0')}s${(ms % 1000).toString().padLeft(3, '0')}';
+    final out = await _pickDestination('${_baseName}_$stamp.png', 'image/png');
+    if (out == null || !mounted) return;
+    await _runWithProgress('Guardando imagen…', (_) async {
+      final dir = await Directory.systemTemp.createTemp('vassets');
+      try {
+        final a = await _renderAssets(dir);
+        await exportFrame(c.project, t, out, textPngs: a.texts, subtitles: a.subs);
+      } finally {
+        await dir.delete(recursive: true);
       }
-      await exportProject(c.project, out, mode, onProgress: (v) => progress.value = v, textPngs: pngs);
-      if (mounted) Navigator.pop(context);
-      _toast('Video exportado');
-    } catch (e) {
-      if (mounted) Navigator.pop(context);
-      debugPrint('$e');
-      _toast(mode == ExportMode.fast
-          ? 'Falló la exportación rápida. Si los clips tienen formatos distintos usa "Preciso".'
-          : 'Falló la exportación. Revisa el registro.');
-    } finally {
-      await tmp.delete(recursive: true);
+    }, 'Imagen guardada', 'No se pudo guardar la imagen.');
+  }
+
+  Future<void> _addSubtitle() async {
+    final text = await _askText('');
+    if (text != null && text.trim().isNotEmpty) c.addSubtitle(text.trim());
+  }
+
+  Future<void> _editSubtitle(int i) async {
+    final text = await _askText(c.project.subtitles[i].text);
+    if (text != null && text.trim().isNotEmpty) c.editSubtitle(i, text.trim());
+  }
+
+  Future<void> _importSrt() async {
+    final path = (await FilePicker.pickFile())?.path;
+    if (path == null || !mounted) return;
+    var replace = false;
+    if (c.project.subtitles.isNotEmpty) {
+      final r = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Ya hay subtítulos'),
+          content: const Text('¿Reemplazarlos o añadir los del archivo?'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Añadir')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Reemplazar')),
+          ],
+        ),
+      );
+      if (r == null) return;
+      replace = r;
     }
+    try {
+      // SRT files in the wild are often Latin-1; fall back when UTF-8 fails.
+      final bytes = await File(path).readAsBytes();
+      String text;
+      try {
+        text = utf8.decode(bytes);
+      } on FormatException {
+        text = latin1.decode(bytes);
+      }
+      final n = c.importSrt(text, replace: replace);
+      _toast(n == 0 ? 'No se encontraron subtítulos en el archivo' : '$n subtítulos importados');
+    } catch (e) {
+      _toast('No se pudo leer el archivo: $e');
+    }
+  }
+
+  Future<void> _exportSrt() async {
+    if (c.project.subtitles.isEmpty) return _toast('No hay subtítulos');
+    final uri = await FilePicker.saveFile(
+      fileName: '$_baseName.srt',
+      bytes: utf8.encode(writeSrt(c.project.subtitles)),
+      mimeType: 'application/x-subrip',
+    );
+    if (uri != null) _toast('Subtítulos guardados');
   }
 
   @override
@@ -261,6 +369,9 @@ class _EditorPageState extends State<EditorPage> {
                     PopupMenuItem(value: c.newProject, child: const Text('Nuevo proyecto')),
                     PopupMenuItem(value: _openProject, child: const Text('Abrir proyecto')),
                     PopupMenuItem(value: _saveProject, child: const Text('Guardar proyecto')),
+                    const PopupMenuDivider(),
+                    PopupMenuItem(value: _importSrt, child: const Text('Importar subtítulos (.srt)')),
+                    PopupMenuItem(value: _exportSrt, child: const Text('Exportar subtítulos (.srt)')),
                   ],
                 ),
               ],
@@ -278,7 +389,7 @@ class _EditorPageState extends State<EditorPage> {
       );
 
   Widget _editor() {
-    final sel = c.selected != null || c.selectedAudio != null || c.selectedOverlay != null;
+    final sel = c.selected != null || c.selectedAudio != null || c.selectedOverlay != null || c.selectedSubtitle != null;
     final selVideo = c.selected != null;
     return Column(
       children: [
@@ -309,7 +420,7 @@ class _EditorPageState extends State<EditorPage> {
             IconButton(tooltip: 'Acercar', icon: const Icon(Icons.zoom_in), onPressed: () => _timeline.currentState?.zoom(1.5)),
           ],
         ),
-        Properties(c: c, onEditText: _editText),
+        Properties(c: c, onEditText: _editText, onEditSubtitle: _editSubtitle),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -324,11 +435,13 @@ class _EditorPageState extends State<EditorPage> {
               _action(Icons.arrow_forward, 'Mover', selVideo ? () => c.moveSelected(1) : null),
               _action(Icons.title, 'Texto', _addText),
               _action(Icons.format_size, 'Título', _addTitle),
+              _action(Icons.subtitles, 'Subtítulo', _addSubtitle),
               _action(Icons.add_photo_alternate, 'Imagen', _addImage),
               _action(Icons.blur_on, 'Pixelar', c.addPixelate),
               _action(Icons.library_music, 'Audio', _importAudio),
               _action(c.recording ? Icons.stop_circle : Icons.mic, c.recording ? 'Detener' : 'Grabar voz', _toggleRecording,
                   color: c.recording ? Colors.redAccent : null),
+              _action(Icons.photo_camera, 'Foto', _exportFrame),
               _action(Icons.undo, 'Deshacer', c.canUndo ? c.undo : null),
             ],
           ),

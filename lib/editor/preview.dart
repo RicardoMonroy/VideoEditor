@@ -61,6 +61,8 @@ class _PreviewState extends State<Preview> {
                 ),
               for (var i = 0; i < c.project.overlays.length; i++)
                 if (c.project.overlays[i].activeAt(c.position) || c.selectedOverlay == i) _box(i, size),
+              for (final s in c.project.subtitles)
+                if (s.activeAt(c.position)) _subtitle(s, size),
             ]);
           }),
         ),
@@ -119,6 +121,17 @@ class _PreviewState extends State<Preview> {
           ]),
         ),
       ),
+    );
+  }
+
+  Widget _subtitle(Subtitle s, Size frame) {
+    final o = widget.c.project.subtitleBox(s, (o) => fitTextHeight(o, frame.width / frame.height));
+    return Positioned(
+      left: o.keys.first.x * frame.width,
+      top: o.keys.first.y * frame.height,
+      width: o.w * frame.width,
+      height: o.h * frame.height,
+      child: IgnorePointer(child: CustomPaint(painter: _TextBoxPainter(o, frame.height))),
     );
   }
 

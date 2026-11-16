@@ -43,6 +43,7 @@ class EditorController extends ChangeNotifier {
   int? selected;
   int? selectedAudio;
   int? selectedOverlay;
+  int? selectedSubtitle;
   bool recording = false;
 
   int? _loadedIndex;
@@ -203,6 +204,7 @@ class EditorController extends ChangeNotifier {
     if (selected != null && selected! >= project.clips.length) selected = null;
     if (selectedAudio != null && selectedAudio! >= project.audio.length) selectedAudio = null;
     if (selectedOverlay != null && selectedOverlay! >= project.overlays.length) selectedOverlay = null;
+    if (selectedSubtitle != null && selectedSubtitle! >= project.subtitles.length) selectedSubtitle = null;
     _applyClipAudio();
     if (position > project.duration) position = project.duration;
     notifyListeners();
@@ -251,7 +253,7 @@ class EditorController extends ChangeNotifier {
     if (added.isNotEmpty) {
       _edit(() {
         project.audio.addAll(added);
-        selected = selectedOverlay = null;
+        selected = selectedOverlay = selectedSubtitle = null;
         selectedAudio = project.audio.length - 1;
       });
     }
@@ -260,19 +262,88 @@ class EditorController extends ChangeNotifier {
 
   void select(int? index) {
     selected = index;
-    selectedAudio = selectedOverlay = null;
+    selectedAudio = selectedOverlay = selectedSubtitle = null;
     notifyListeners();
   }
 
   void selectAudio(int? index) {
     selectedAudio = index;
-    selected = selectedOverlay = null;
+    selected = selectedOverlay = selectedSubtitle = null;
     notifyListeners();
   }
 
   void selectOverlay(int? index) {
     selectedOverlay = index;
-    selected = selectedAudio = null;
+    selected = selectedAudio = selectedSubtitle = null;
+    notifyListeners();
+  }
+
+  void selectSubtitle(int? index) {
+    selectedSubtitle = index;
+    selected = selectedAudio = selectedOverlay = null;
+    notifyListeners();
+  }
+
+  // ---- Subtitles ----
+
+  void _sortSubtitles() {
+    final sel = selectedSubtitle == null ? null : project.subtitles[selectedSubtitle!];
+    project.subtitles.sort((a, b) => a.from.compareTo(b.from));
+    if (sel != null) selectedSubtitle = project.subtitles.indexOf(sel);
+  }
+
+  /// Adds a 2 s subtitle at the playhead.
+  void addSubtitle(String text) => _edit(() {
+        final s = Subtitle(position, position + const Duration(seconds: 2), text);
+        project.subtitles.add(s);
+        selected = selectedAudio = selectedOverlay = null;
+        selectedSubtitle = project.subtitles.indexOf(s);
+        _sortSubtitles();
+      });
+
+  void editSubtitle(int i, String text) => _edit(() => project.subtitles[i].text = text);
+
+  /// Sets subtitle [i]'s start or end to the playhead.
+  void subtitleEdgeHere(int i, {required bool start}) => _edit(() {
+        final s = project.subtitles[i];
+        if (start && position < s.to - minClipLength) s.from = position;
+        if (!start && position > s.from + minClipLength) s.to = position;
+        _sortSubtitles();
+      });
+
+  /// Loads SRT lines; [replace] drops the current ones first. Returns how many were read.
+  int importSrt(String text, {bool replace = false}) {
+    final subs = parseSrt(text);
+    if (subs.isEmpty) return 0;
+    _edit(() {
+      if (replace) project.subtitles.clear();
+      project.subtitles.addAll(subs);
+      selectedSubtitle = null;
+      _sortSubtitles();
+    });
+    return subs.length;
+  }
+
+  void dragSubtitleMove(int i, Duration d) {
+    final s = project.subtitles[i];
+    if (s.from + d < Duration.zero) d = -s.from;
+    s
+      ..from += d
+      ..to += d;
+    notifyListeners();
+  }
+
+  void dragSubtitleFrom(int i, Duration d) {
+    final s = project.subtitles[i];
+    final f = s.from + d;
+    s.from = f < Duration.zero ? Duration.zero : (f > s.to - minClipLength ? s.to - minClipLength : f);
+    notifyListeners();
+  }
+
+  void dragSubtitleTo(int i, Duration d) {
+    final s = project.subtitles[i];
+    final t = s.to + d;
+    s.to = t < s.from + minClipLength ? s.from + minClipLength : t;
     notifyListeners();
   }
 
@@ -283,7 +354,7 @@ class EditorController extends ChangeNotifier {
   int _addOverlay(OverlayItem o) {
     _edit(() {
       project.overlays.add(o);
-      selected = selectedAudio = null;
+      selected = selectedAudio = selectedSubtitle = null;
       selectedOverlay = project.overlays.length - 1;
     });
     return project.overlays.length - 1;
@@ -432,6 +503,14 @@ class EditorController extends ChangeNotifier {
   }
 
   void deleteSelected() {
+    final si = selectedSubtitle;
+    if (si != null) {
+      _edit(() {
+        project.subtitles.removeAt(si);
+        selectedSubtitle = null;
+      });
+      return;
+    }
     final oi = selectedOverlay;
     if (oi != null) {
       _edit(() {
@@ -516,6 +595,7 @@ class EditorController extends ChangeNotifier {
   }
 
   void endTrim() {
+    if (selectedSubtitle != null) _sortSubtitles();
     if (_undo.isNotEmpty && _undo.last == project.encode()) _undo.removeLast();
     _afterEdit();
   }
@@ -570,14 +650,14 @@ class EditorController extends ChangeNotifier {
     _edit(() {
       project.audio.add(AudioClip(
           path: path, start: Duration.zero, end: info.duration, sourceDuration: info.duration, at: at < Duration.zero ? Duration.zero : at));
-      selected = selectedOverlay = null;
+      selected = selectedOverlay = selectedSubtitle = null;
       selectedAudio = project.audio.length - 1;
     });
   }
 
   void newProject() => _edit(() {
         project = Project();
-        selected = selectedAudio = selectedOverlay = null;
+        selected = selectedAudio = selectedOverlay = selectedSubtitle = null;
         position = Duration.zero;
         _loadedIndex = null;
       });
@@ -601,7 +681,7 @@ class EditorController extends ChangeNotifier {
 
   void _load(Project p) => _edit(() {
         project = p;
-        selected = selectedAudio = selectedOverlay = null;
+        selected = selectedAudio = selectedOverlay = selectedSubtitle = null;
         position = Duration.zero;
         _loadedIndex = null;
       });

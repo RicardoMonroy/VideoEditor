@@ -112,7 +112,7 @@ MediaInfo parseProbe(String json) {
       .firstOrNull;
   if (rot != null && rot.abs() % 180 == 90) (w, h) = (h, w);
   return MediaInfo(
-    duration: Duration(microseconds: (double.parse(j['format']['duration'] as String) * 1e6).round()),
+    duration: Duration(microseconds: (double.parse(j['format']['duration'] as String? ?? '0') * 1e6).round()),
     width: w,
     height: h,
     fps: fps > 0 && fps <= 240 ? fps : 30,

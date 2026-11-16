@@ -143,6 +143,28 @@ void main() {
     expect([r[0].speed, r[0].transition, r[1].transition], [2.0, Transition.black, Transition.white]);
   });
 
+  test('SRT parse tolerates BOM/CRLF/tags and round-trips', () {
+    const srt = '\uFEFF1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Hola</i>\r\nmundo\r\n\r\n'
+        '2\r\n00:00:00.250 --> 00:00:01.000\r\nPrimero\r\n\r\nbasura sin tiempo\r\n';
+    final subs = parseSrt(srt);
+    expect(subs.map((x) => x.text), ['Primero', 'Hola\nmundo']); // sorted, tags stripped
+    expect([subs[1].from, subs[1].to], [s(1.5), s(3)]);
+    final again = parseSrt(writeSrt(subs));
+    expect(again.map((x) => [x.from, x.to, x.text]), subs.map((x) => [x.from, x.to, x.text]));
+    expect(writeSrt(subs), startsWith('1\n00:00:00,250 --> 00:00:01,000\nPrimero\n'));
+  });
+
+  test('subtitle concat list fills gaps with blank and repeats the last entry', () {
+    final l = writeSubtitleList([(png: 'a.png', from: s(1), to: s(2))], 'blank.png', s(3));
+    expect(l.split('\n').where((x) => x.isNotEmpty).toList(), [
+      'ffconcat version 1.0',
+      "file 'blank.png'", 'duration 1.000000',
+      "file 'a.png'", 'duration 1.000000',
+      "file 'blank.png'", 'duration 2.000000',
+      "file 'blank.png'",
+    ]);
+  });
+
   test('parseProbe swaps size for rotated phone video', () {
     final i = parseProbe('{"streams":[{"codec_type":"video","width":1920,"height":1080,"avg_frame_rate":"30000/1001",'
         '"side_data_list":[{"rotation":-90}]},{"codec_type":"audio"}],"format":{"duration":"12.5"}}');
@@ -265,6 +287,48 @@ void main() {
       }
       expect(maxOf(await frame(2.0)), lessThan(40)); // at the cut: black
       expect(maxOf(await frame(2.8)), greaterThan(150)); // second clip back in colour
+    });
+
+    test('presets: 480p downscales shorter side, mp3 is audio only, budget sets bitrate', () async {
+      final p = Project(clips: [clip(a, 0, 2, 4)]);
+      final small = '${dir.path}/small.mp4', mp3 = '${dir.path}/a.mp3';
+      final big = Project(clips: [clip(a, 0, 2, 4)]);
+      await exportProject(big, small, ExportMode.precise, preset: Preset.p480); // 320x240 is already below: untouched
+      expect([(await probe(small)).width, (await probe(small)).height], [320, 240]);
+      final info = await probe(a);
+      final args = preciseArgs(p, [info], 'x.mp4', preset: Preset.whatsapp).join(' ');
+      expect(args, contains('-b:v 8000k')); // 2 s easily fits 15 MB: capped at max rate
+      final scaled = preciseArgs(p, [MediaInfo(duration: s(4), width: 1920, height: 1080, fps: 30, hasAudio: true)], 'x.mp4',
+          preset: Preset.p720);
+      expect(scaled.join(' '), contains('scale=-2:720'));
+      await exportProject(p, mp3, ExportMode.precise, preset: Preset.mp3);
+      final m = await probe(mp3);
+      expect([m.hasVideo, m.hasAudio], [false, true]);
+      expect(m.duration.inMilliseconds, closeTo(2000, 100));
+    });
+
+    test('frame export and burned-in subtitles', () async {
+      // Full-frame subtitle image: transparent with a red bar at the bottom.
+      final sub = '${dir.path}/sub.png';
+      // (drawbox would leave alpha at 0, so overlay an opaque bar instead)
+      await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=black@0:s=320x240,format=rgba', '-f', 'lavfi', '-i', 'color=red:s=320x40,format=rgba',
+        '-filter_complex', '[0][1]overlay=0:200', '-frames:v', '1', sub]);
+      final p = Project(clips: [clip(a, 0, 3, 4)]);
+      final out = '${dir.path}/subs.mp4';
+      await exportProject(p, out, ExportMode.precise, subtitles: [(png: sub, from: s(1), to: s(2))]);
+      Future<List<int>> px(String f, double t) async => (await Process.run('ffmpeg', ['-v', 'error', '-ss', '$t', '-i', f,
+              '-frames:v', '1', '-vf', 'format=rgb24,crop=2:2:160:220', '-f', 'rawvideo', '-'], stdoutEncoding: null))
+          .stdout as List<int>;
+      bool red(List<int> v) => v[0] > 180 && v[1] < 80 && v[2] < 80;
+      expect(red(await px(out, 1.5)), isTrue);
+      expect(red(await px(out, 0.5)), isFalse);
+      expect(red(await px(out, 2.5)), isFalse);
+
+      final png = '${dir.path}/frame.png';
+      await exportFrame(p, s(1.5), png, subtitles: [(png: sub, from: s(1), to: s(2))]);
+      final f = await probe(png);
+      expect([f.width, f.height], [320, 240]);
+      expect(red(await px(png, 0)), isTrue);
     });
 
     test('fast stream-copies same-format clips', () async {

@@ -3,6 +3,28 @@ import 'dart:io';
 import '../model/project.dart';
 import 'ffmpeg.dart';
 
+/// Output targets for a re-encoded export.
+enum Preset {
+  original('Original', 'Misma resolución que el primer clip'),
+  p1080('1080p', 'Full HD', maxSide: 1080),
+  p720('720p', 'HD, archivo más ligero', maxSide: 720),
+  p480('480p', 'Muy ligero', maxSide: 480),
+  whatsapp('WhatsApp', '720p, máximo 16 MB', maxSide: 720, maxBytes: 15000000),
+  mp3('Solo audio', 'MP3 con la mezcla de sonido');
+
+  const Preset(this.label, this.detail, {this.maxSide, this.maxBytes});
+  final String label, detail;
+
+  /// Limit for the shorter side of the frame (720 = "720p" for landscape and portrait alike).
+  final int? maxSide;
+
+  /// Size budget; video bitrate is derived from the duration.
+  final int? maxBytes;
+
+  bool get audioOnly => this == mp3;
+  String get extension => audioOnly ? 'mp3' : 'mp4';
+}
+
 enum ExportMode {
   /// Re-encodes: frame-exact cuts, joins clips of any size/format.
   precise,
@@ -16,16 +38,22 @@ enum ExportMode {
 /// Output size and frame rate follow the first clip; others are letterboxed to fit.
 /// Extra sounds are mixed over the clips' own audio; anything past the video end is cut.
 /// [textPngs] maps overlay index to a pre-rendered PNG of that text box at output size.
-List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, String> textPngs = const {}}) {
-  // Output frame = first clip after its user rotation.
-  final turned = p.clips.first.rotation.isOdd;
-  final w0 = turned ? info.first.height : info.first.width, h0 = turned ? info.first.width : info.first.height;
-  final w = w0.isEven ? w0 : w0 + 1;
-  final h = h0.isEven ? h0 : h0 + 1;
+/// [subtitleList] is an ffconcat file of full-frame subtitle PNGs (see [writeSubtitleList]).
+/// [frameAt] renders just that frame as an image instead of a video.
+List<String> preciseArgs(
+  Project p,
+  List<MediaInfo> info,
+  String out, {
+  Map<int, String> textPngs = const {},
+  String? subtitleList,
+  Preset preset = Preset.original,
+  Duration? frameAt,
+}) {
+  final video = !preset.audioOnly, audio = frameAt == null;
+  final (:w, :h) = outputSize(p, info.first);
   final fps = info.first.fps.toStringAsFixed(3);
   final args = <String>[];
   final filters = <String>[];
-  final concatIn = StringBuffer();
   var input = 0;
   int addInput(List<String> a) {
     args.addAll(a);
@@ -42,44 +70,65 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, 
     final inHalf = prev == null || prev.transition == Transition.none ? null : prev.transitionLength * 0.5;
     // Input seeking with re-encode is frame-accurate and avoids decoding the skipped part.
     final v = addInput(['-ss', _sec(c.start), '-t', srcLen, '-i', c.path]);
-    final vf = StringBuffer('[$v:v]');
-    vf.write(switch (c.rotation % 4) { 1 => 'transpose=1,', 2 => 'hflip,vflip,', 3 => 'transpose=2,', _ => '' });
-    if (c.speed != 1) vf.write('setpts=(PTS-STARTPTS)/${c.speed},');
-    vf.write('scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$fps');
-    if (c.hasColor) vf.write(',eq=brightness=${c.brightness.toStringAsFixed(3)}:contrast=${c.contrast.toStringAsFixed(3)}:saturation=${c.saturation.toStringAsFixed(3)}');
-    if (inHalf != null) vf.write(',fade=t=in:st=0:d=${_sec(inHalf)}:color=${prev!.transition.name}');
-    if (outHalf != null) vf.write(',fade=t=out:st=${_sec(c.length - outHalf)}:d=${_sec(outHalf)}:color=${c.transition.name}');
-    vf.write(',format=yuv420p[v$i]');
-    filters.add(vf.toString());
+    if (video) {
+      final vf = StringBuffer('[$v:v]');
+      vf.write(switch (c.rotation % 4) {
+        1 => 'transpose=1,',
+        2 => 'hflip,vflip,',
+        3 => 'transpose=2,',
+        _ => '',
+      });
+      if (c.speed != 1) vf.write('setpts=(PTS-STARTPTS)/${c.speed},');
+      vf.write('scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$fps');
+      if (c.hasColor) {
+        vf.write(
+          ',eq=brightness=${c.brightness.toStringAsFixed(3)}:contrast=${c.contrast.toStringAsFixed(3)}:saturation=${c.saturation.toStringAsFixed(3)}',
+        );
+      }
+      if (inHalf != null) vf.write(',fade=t=in:st=0:d=${_sec(inHalf)}:color=${prev!.transition.name}');
+      if (outHalf != null) vf.write(',fade=t=out:st=${_sec(c.length - outHalf)}:d=${_sec(outHalf)}:color=${c.transition.name}');
+      vf.write(',format=yuv420p[v$i]');
+      filters.add(vf.toString());
+    }
+    if (!audio) continue;
 
     final silent = !info[i].hasAudio || c.muted || c.volume == 0;
-    String audio;
+    String aIn;
     if (silent) {
       // concat needs an audio stream per segment; give silent clips a silent track.
-      audio = '[${addInput(['-f', 'lavfi', '-t', srcLen, '-i', 'anullsrc=r=48000:cl=stereo'])}:a]';
+      aIn = '[${addInput(['-f', 'lavfi', '-t', srcLen, '-i', 'anullsrc=r=48000:cl=stereo'])}:a]';
     } else if (c.audioOffset == Duration.zero) {
-      audio = '[$v:a]';
+      aIn = '[$v:a]';
     } else {
       // Audio at clip time t comes from source t - offset; pad with silence if that is before 0.
       final from = c.start - c.audioOffset;
       final a = addInput(['-ss', _sec(from < Duration.zero ? Duration.zero : from), '-t', srcLen, '-i', c.path]);
-      audio = from < Duration.zero ? '[$a:a]adelay=${-from.inMilliseconds}:all=1,' : '[$a:a]';
+      aIn = from < Duration.zero ? '[$a:a]adelay=${-from.inMilliseconds}:all=1,' : '[$a:a]';
     }
-    final af = StringBuffer('${audio}aresample=48000,aformat=channel_layouts=stereo,');
+    final af = StringBuffer('${aIn}aresample=48000,aformat=channel_layouts=stereo,');
     if (c.speed != 1) af.write('${atempo(c.speed)},');
     af.write('volume=${c.volume.toStringAsFixed(3)},apad,atrim=0:$len,asetpts=PTS-STARTPTS');
     if (inHalf != null) af.write(',afade=t=in:st=0:d=${_sec(inHalf)}');
     if (outHalf != null) af.write(',afade=t=out:st=${_sec(c.length - outHalf)}:d=${_sec(outHalf)}');
     filters.add('$af[a$i]');
-    concatIn.write('[v$i][a$i]');
   }
-  final mix = p.audio.isNotEmpty;
-  final vOut = p.overlays.isEmpty ? 'v' : 'o0';
-  filters.add('${concatIn}concat=n=${p.clips.length}:v=1:a=1[$vOut][${mix ? 'base' : 'a'}]');
+  // concat wants [v0][a0][v1][a1]...; rebuild in that order from what was produced.
+  final order = StringBuffer();
+  for (var i = 0; i < p.clips.length; i++) {
+    if (video) order.write('[v$i]');
+    if (audio) order.write('[a$i]');
+  }
+  final mix = audio && p.audio.isNotEmpty;
+  var cur = 'c'; // running video label
+  var aLabel = mix ? 'base' : 'a';
+  filters.add(
+    '${order}concat=n=${p.clips.length}:v=${video ? 1 : 0}:a=${audio ? 1 : 0}'
+    '${video ? '[c]' : ''}${audio ? '[$aLabel]' : ''}',
+  );
 
-  for (var k = 0; k < p.overlays.length; k++) {
+  for (var k = 0; k < (video ? p.overlays.length : 0); k++) {
     final o = p.overlays[k];
-    final cur = 'o$k', next = k + 1 == p.overlays.length ? 'v' : 'o${k + 1}';
+    final next = 'o$k';
     // Even pixel sizes keep chroma-subsampled crops/scales exact.
     final ow = (o.w * w / 2).round() * 2, oh = (o.h * h / 2).round() * 2;
     final x = posExpr(o, (kf) => kf.x * w), y = posExpr(o, (kf) => kf.y * h);
@@ -87,10 +136,13 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, 
     switch (o.kind) {
       case OverlayKind.pixelate:
         final px = (o.block * h).round().clamp(2, 1 << 20);
-        filters.add('[$cur]split[m$k][c$k];'
-            "[c$k]crop=w=$ow:h=$oh:x='$x':y='$y',"
-            'scale=w=${(ow / px).ceil()}:h=${(oh / px).ceil()},scale=w=$ow:h=$oh:flags=neighbor[p$k];'
-            "[m$k][p$k]overlay=x='$x':y='$y':$enable[$next]");
+        filters.add(
+          '[$cur]split[m$k][c$k];'
+          "[c$k]crop=w=$ow:h=$oh:x='$x':y='$y',"
+          'scale=w=${(ow / px).ceil()}:h=${(oh / px).ceil()},scale=w=$ow:h=$oh:flags=neighbor[p$k];'
+          "[m$k][p$k]overlay=x='$x':y='$y':$enable[$next]",
+        );
+        cur = next;
       case OverlayKind.text:
       case OverlayKind.image:
         final src = o.kind == OverlayKind.text ? textPngs[k] : o.path;
@@ -100,16 +152,32 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, 
         if (o.fade > Duration.zero) {
           // Fading needs frames over time: loop the still up to the overlay's end, then fade its alpha.
           n = addInput(['-loop', '1', '-framerate', fps, '-t', _sec(o.to), '-i', src]);
-          fade = ',fade=t=in:st=${_sec(o.from)}:d=${_sec(o.fade)}:alpha=1'
+          fade =
+              ',fade=t=in:st=${_sec(o.from)}:d=${_sec(o.fade)}:alpha=1'
               ',fade=t=out:st=${_sec(o.to - o.fade)}:d=${_sec(o.fade)}:alpha=1';
         } else {
           // A single still input: overlay repeats its last frame (eof_action=repeat) for the whole range.
           n = addInput(['-i', src]);
           fade = '';
         }
-        filters.add('[$n:v]format=rgba,scale=w=$ow:h=$oh$fade[i$k];'
-            "[$cur][i$k]overlay=x='$x':y='$y':$enable[$next]");
+        filters.add(
+          '[$n:v]format=rgba,scale=w=$ow:h=$oh$fade[i$k];'
+          "[$cur][i$k]overlay=x='$x':y='$y':$enable[$next]",
+        );
+        cur = next;
     }
+  }
+
+  if (video && subtitleList != null) {
+    final n = addInput(['-f', 'concat', '-safe', '0', '-i', subtitleList]);
+    filters.add('[$n:v]format=rgba[subs];[$cur][subs]overlay=0:0:eof_action=pass[st]');
+    cur = 'st';
+  }
+
+  final side = preset.maxSide;
+  if (video && side != null && (w < h ? w : h) > side) {
+    filters.add(w < h ? '[$cur]scale=$side:-2[z]' : '[$cur]scale=-2:$side[z]');
+    cur = 'z';
   }
 
   if (mix) {
@@ -129,17 +197,77 @@ List<String> preciseArgs(Project p, List<MediaInfo> info, String out, {Map<int, 
     }
     // normalize=0 keeps each track at the volume the user set instead of dividing by input count.
     filters.add('${mixIn}amix=inputs=${p.audio.length + 1}:duration=first:normalize=0[a]');
+    aLabel = 'a';
   }
 
+  final head = [...args, '-filter_complex', filters.join(';')];
+  if (frameAt != null) {
+    // Output seek: everything before [frameAt] is filtered but not encoded.
+    // image2pipe writes into the already-open output; image2 re-opens the file per frame,
+    // which crashes ffmpeg-kit's SAF protocol on Android (segfault in saf_open).
+    return [...head, '-map', '[$cur]', '-ss', _sec(frameAt), '-frames:v', '1', '-c:v', 'png', '-f', 'image2pipe', out];
+  }
+  if (!video) return [...head, '-map', '[$aLabel]', '-c:a', 'libmp3lame', '-b:a', '192k', out];
+  final budget = preset.maxBytes;
+  final List<String> vCodec;
+  if (budget != null) {
+    // Bitrate that fits the size budget (8% margin for container + rate-control overshoot).
+    final secs = p.duration.inMicroseconds / 1e6;
+    final kbps = ((budget * 8 * 0.92 / secs - 128000) / 1000).floor().clamp(200, 8000);
+    vCodec = ['-b:v', '${kbps}k', '-maxrate', '${kbps}k', '-bufsize', '${kbps * 2}k'];
+  } else {
+    vCodec = ['-crf', '20'];
+  }
   return [
-    ...args,
-    '-filter_complex', filters.join(';'),
-    '-map', '[v]', '-map', '[a]',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
-    '-c:a', 'aac', '-b:a', '192k',
+    ...head,
+    '-map',
+    '[$cur]',
+    '-map',
+    '[$aLabel]',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    ...vCodec,
+    '-c:a',
+    'aac',
+    '-b:a',
+    budget != null ? '128k' : '192k',
     ..._faststart(out),
     out,
   ];
+}
+
+/// Output frame size: the first clip after its user rotation, rounded up to even.
+({int w, int h}) outputSize(Project p, MediaInfo first) {
+  final turned = p.clips.first.rotation.isOdd;
+  final w0 = turned ? first.height : first.width, h0 = turned ? first.width : first.height;
+  return (w: w0.isEven ? w0 : w0 + 1, h: h0.isEven ? h0 : h0 + 1);
+}
+
+/// Writes an ffconcat list showing each subtitle image for its time range and [blank] in between.
+/// [frames] must be sorted and non-overlapping.
+String writeSubtitleList(List<({String png, Duration from, Duration to})> frames, String blank, Duration total) {
+  String q(String f) => "file '${f.replaceAll("'", r"'\''")}'";
+  final b = StringBuffer('ffconcat version 1.0\n');
+  var t = Duration.zero;
+  void show(String f, Duration d) {
+    if (d <= Duration.zero) return;
+    b
+      ..writeln(q(f))
+      ..writeln('duration ${_sec(d)}');
+  }
+
+  for (final f in frames) {
+    final from = f.from < t ? t : f.from;
+    show(blank, from - t);
+    show(f.png, f.to - from);
+    t = f.to > t ? f.to : t;
+  }
+  show(blank, (total > t ? total : t) - t + const Duration(seconds: 1));
+  // The concat demuxer ignores the last entry's duration; repeat it so the timing above holds.
+  b.writeln(q(blank));
+  return b.toString();
 }
 
 /// FFmpeg expression for an overlay coordinate over time `t`: piecewise-linear between keyframes,
@@ -179,9 +307,53 @@ List<String> _faststart(String out) => out.startsWith('saf:') ? const [] : const
 
 String _sec(Duration d) => (d.inMicroseconds / 1e6).toStringAsFixed(6);
 
+/// Renders the frame at sequence time [t] (with every effect) to an image file [out].
+Future<void> exportFrame(
+  Project p,
+  Duration t,
+  String out, {
+  Map<int, String> textPngs = const {},
+  List<({String png, Duration from, Duration to})> subtitles = const [],
+}) async {
+  final info = [for (final c in p.clips) await probe(c.path)];
+  await _withSubtitles(
+    p,
+    info,
+    subtitles,
+    (list) => runFfmpeg(preciseArgs(p, info, out, textPngs: textPngs, subtitleList: list, frameAt: t)),
+  );
+}
+
+Future<void> _withSubtitles(
+  Project p,
+  List<MediaInfo> info,
+  List<({String png, Duration from, Duration to})> subtitles,
+  Future<void> Function(String? list) run,
+) async {
+  if (subtitles.isEmpty) return run(null);
+  final tmp = await Directory.systemTemp.createTemp('vsubs');
+  try {
+    final (:w, :h) = outputSize(p, info.first);
+    final blank = '${tmp.path}/blank.png';
+    await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=black@0:s=${w}x$h,format=rgba', '-frames:v', '1', blank]);
+    final list = File('${tmp.path}/subs.ffconcat')..writeAsStringSync(writeSubtitleList(subtitles, blank, p.duration));
+    await run(list.path);
+  } finally {
+    await tmp.delete(recursive: true);
+  }
+}
+
 /// Exports [p] to [out]. [onProgress] gets 0..1.
-Future<void> exportProject(Project p, String out, ExportMode mode,
-    {void Function(double)? onProgress, Map<int, String> textPngs = const {}}) async {
+/// [subtitles] are full-frame PNGs (output size) with their time ranges, sorted.
+Future<void> exportProject(
+  Project p,
+  String out,
+  ExportMode mode, {
+  void Function(double)? onProgress,
+  Map<int, String> textPngs = const {},
+  List<({String png, Duration from, Duration to})> subtitles = const [],
+  Preset preset = Preset.original,
+}) async {
   final total = p.duration.inMicroseconds;
   void report(Duration t) => onProgress?.call((t.inMicroseconds / total).clamp(0, 1).toDouble());
 
@@ -190,7 +362,15 @@ Future<void> exportProject(Project p, String out, ExportMode mode,
   }
   if (mode == ExportMode.precise) {
     final info = [for (final c in p.clips) await probe(c.path)];
-    await runFfmpeg(preciseArgs(p, info, out, textPngs: textPngs), onTime: report);
+    await _withSubtitles(
+      p,
+      info,
+      subtitles,
+      (list) => runFfmpeg(
+        preciseArgs(p, info, out, textPngs: textPngs, subtitleList: list, preset: preset),
+        onTime: report,
+      ),
+    );
     return;
   }
 
@@ -201,10 +381,23 @@ Future<void> exportProject(Project p, String out, ExportMode mode,
     for (var i = 0; i < p.clips.length; i++) {
       final c = p.clips[i];
       final seg = '${tmp.path}/seg$i.mp4'; // mp4 segments drift least on concat (measured vs mkv/ts)
-      await runFfmpeg(
-        ['-ss', _sec(c.start), '-i', c.path, '-t', _sec(c.length), '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-avoid_negative_ts', 'make_zero', seg],
-        onTime: (t) => report(done + t),
-      );
+      await runFfmpeg([
+        '-ss',
+        _sec(c.start),
+        '-i',
+        c.path,
+        '-t',
+        _sec(c.length),
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0?',
+        '-c',
+        'copy',
+        '-avoid_negative_ts',
+        'make_zero',
+        seg,
+      ], onTime: (t) => report(done + t));
       done += c.length;
       list.writeln("file '${seg.replaceAll("'", r"'\''")}'");
     }

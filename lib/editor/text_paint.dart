@@ -50,3 +50,16 @@ Future<Uint8List> renderTextPng(OverlayItem o, int frameW, int frameH) async {
   img.dispose();
   return png!.buffer.asUint8List();
 }
+
+/// Renders subtitle [s] in the project's subtitle style onto a transparent full frame ([frameW] x [frameH]),
+/// so all subtitles can be played back as one image sequence on top of the video.
+Future<Uint8List> renderSubtitlePng(Project p, Subtitle s, int frameW, int frameH) async {
+  final o = p.subtitleBox(s, (o) => fitTextHeight(o, frameW / frameH));
+  final rec = ui.PictureRecorder();
+  final canvas = Canvas(rec)..translate(o.keys.first.x * frameW, o.keys.first.y * frameH);
+  paintTextBox(canvas, Size(o.w * frameW, o.h * frameH), o, frameH.toDouble());
+  final img = await rec.endRecording().toImage(frameW, frameH);
+  final png = await img.toByteData(format: ui.ImageByteFormat.png);
+  img.dispose();
+  return png!.buffer.asUint8List();
+}

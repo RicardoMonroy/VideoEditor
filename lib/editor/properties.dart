@@ -5,9 +5,10 @@ import 'editor_controller.dart';
 
 /// Settings of the selected clip, sound or overlay. Empty when nothing is selected.
 class Properties extends StatefulWidget {
-  const Properties({super.key, required this.c, required this.onEditText});
+  const Properties({super.key, required this.c, required this.onEditText, required this.onEditSubtitle});
   final EditorController c;
   final void Function(int index) onEditText;
+  final void Function(int index) onEditSubtitle;
 
   @override
   State<Properties> createState() => _PropertiesState();
@@ -31,6 +32,8 @@ class _PropertiesState extends State<Properties> {
   Widget build(BuildContext context) {
     final vi = c.selected, ai = c.selectedAudio, oi = c.selectedOverlay;
     if (oi != null) return _overlay(oi);
+    final si = c.selectedSubtitle;
+    if (si != null) return _subtitle(si);
     if (vi != null) {
       final clip = c.project.clips[vi];
       return Column(mainAxisSize: MainAxisSize.min, children: [
@@ -101,6 +104,24 @@ class _PropertiesState extends State<Properties> {
       ]);
     }
     return const SizedBox.shrink();
+  }
+
+  Widget _subtitle(int i) {
+    final p = c.project;
+    return _panel([
+      FilledButton.tonalIcon(onPressed: () => widget.onEditSubtitle(i), icon: const Icon(Icons.edit), label: const Text('Editar')),
+      TextButton.icon(
+        onPressed: () => c.subtitleEdgeHere(i, start: true),
+        icon: const Icon(Icons.first_page),
+        label: const Text('Inicio aquí'),
+      ),
+      TextButton.icon(onPressed: () => c.subtitleEdgeHere(i, start: false), icon: const Icon(Icons.last_page), label: const Text('Fin aquí')),
+      // Style is shared by every subtitle.
+      _slider('Tamaño (todos)', p.subFontSize, 0.03, 0.1, (v) => p.subFontSize = v),
+      _slider('Altura (todos)', p.subBottom, 0.2, 1, (v) => p.subBottom = v),
+      _swatches(_textColors, p.subColor, (v) => c.change((p) => p.subColor = v)),
+      _swatches(_backgrounds, p.subBackground, (v) => c.change((p) => p.subBackground = v), label: 'Fondo'),
+    ]);
   }
 
   Widget _overlay(int i) {

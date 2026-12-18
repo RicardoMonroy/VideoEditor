@@ -85,7 +85,14 @@ jobs:
         shell: pwsh
         run: |
           $zip = "ffmpeg.zip"
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-gpl-9.0.zip" -OutFile $zip
+          # BtbN only keeps the newest release lines (n9.0 vanished when n9.1 came out): take the newest
+          # static GPL build listed instead of a fixed file name.
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" -Headers @{ Authorization = "Bearer ${{ github.token }}" }
+          $asset = $rel.assets | Where-Object { $_.name -match '^ffmpeg-n[\d.]+-latest-win64-gpl-[\d.]+\.zip$' } |
+            Sort-Object { [version]($_.name -replace '^ffmpeg-n([\d.]+)-.*$', '$1') } -Descending | Select-Object -First 1
+          if (-not $asset) { throw "No win64 GPL FFmpeg build found in BtbN/FFmpeg-Builds" }
+          Write-Host "FFmpeg: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
           Expand-Archive $zip -DestinationPath ffmpeg
           $bin = Get-ChildItem -Recurse -Path ffmpeg -Filter ffmpeg.exe | Select-Object -First 1
           Copy-Item "$($bin.DirectoryName)\ffmpeg.exe", "$($bin.DirectoryName)\ffprobe.exe" build\windows\x64\runner\Release\

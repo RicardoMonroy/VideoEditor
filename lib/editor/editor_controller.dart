@@ -31,7 +31,7 @@ class EditorController extends ChangeNotifier {
     _subs = [
       player.stream.position.listen(_onPlayerPosition),
       player.stream.playing.listen((p) {
-        playing = p;
+        playing = p || _stillTimer != null; // a still clip "plays" with the player paused
         if (!p) _syncAudio();
         notifyListeners();
       }),
@@ -49,6 +49,9 @@ class EditorController extends ChangeNotifier {
   int? selectedAudio;
   int? selectedOverlay;
   int? selectedSubtitle;
+
+  /// Clip whose crop is being edited: the preview shows it uncropped with a frame to drag.
+  int? cropping;
   bool recording = false;
 
   int? _loadedIndex;
@@ -74,6 +77,7 @@ class EditorController extends ChangeNotifier {
 
   /// Moves the playhead to sequence time [t]. Rapid calls (scrubbing) are coalesced.
   Future<void> seek(Duration t) async {
+    _stopStill();
     if (_seeking) {
       _pendingSeek = t;
       return;
@@ -89,6 +93,12 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> _show(int index, Duration source) async {
+    // Image clips are drawn by the preview; the player just waits paused on the last video.
+    if (project.clips[index].still) {
+      _loadedIndex = index;
+      if (player.state.playing) await player.pause();
+      return;
+    }
     _seeking = true;
     try {
       final path = project.clips[index].path;
@@ -155,13 +165,64 @@ class EditorController extends ChangeNotifier {
     }
   }
 
+  // ---- Still (image) clips ----
+
+  Timer? _stillTimer;
+  late DateTime _stillT0;
+  late Duration _stillPos0;
+
+  /// Plays image clips by advancing the playhead with a clock; hands back to the player at the next video.
+  void _startStill() {
+    _stillT0 = DateTime.now();
+    _stillPos0 = position;
+    playing = true;
+    _stillTimer ??= Timer.periodic(const Duration(milliseconds: 33), (_) {
+      final i = _loadedIndex;
+      if (i == null || i >= project.clips.length) return _stopStill();
+      position = _stillPos0 + DateTime.now().difference(_stillT0);
+      final end = project.offsetOf(i) + project.clips[i].length;
+      if (position >= end) {
+        if (i + 1 >= project.clips.length) {
+          position = project.duration;
+          _stopStill();
+        } else if (project.clips[i + 1].still) {
+          _loadedIndex = i + 1;
+        } else {
+          _stopStill();
+          position = end;
+          unawaited(_show(i + 1, project.clips[i + 1].start).then((_) => player.play()));
+        }
+      }
+      _syncAudio();
+      notifyListeners();
+    });
+  }
+
+  void _stopStill() {
+    if (_stillTimer == null) return;
+    _stillTimer!.cancel();
+    _stillTimer = null;
+    playing = player.state.playing;
+    _syncAudio();
+    notifyListeners();
+  }
+
   void _onPlayerPosition(Duration pos) {
     final i = _loadedIndex;
     if (_seeking || i == null || i >= project.clips.length) return;
     final c = project.clips[i];
+    if (c.still) return; // stale player events while an image clip is showing
     if (pos >= c.end && playing) {
       if (i + 1 < project.clips.length) {
-        unawaited(_show(i + 1, project.clips[i + 1].start).then((_) => player.play()));
+        final next = project.clips[i + 1];
+        if (next.still) {
+          position = project.offsetOf(i + 1);
+          _loadedIndex = i + 1;
+          _startStill(); // before pausing, so `playing` stays true
+          unawaited(player.pause());
+          return;
+        }
+        unawaited(_show(i + 1, next.start).then((_) => player.play()));
       } else {
         unawaited(player.pause());
         position = project.duration;
@@ -177,10 +238,14 @@ class EditorController extends ChangeNotifier {
   }
 
   Future<void> togglePlay() async {
-    if (playing) return player.pause();
+    if (playing) {
+      if (_stillTimer != null) return _stopStill();
+      return player.pause();
+    }
     if (project.clips.isEmpty) return;
     // Restart from the beginning when parked at the end.
     if (position >= project.duration - const Duration(milliseconds: 50)) await seek(Duration.zero);
+    if (currentClip?.still ?? false) return _startStill();
     await player.play();
   }
 
@@ -188,6 +253,7 @@ class EditorController extends ChangeNotifier {
   Future<void> stepFrame(int dir) async {
     final i = _loadedIndex;
     if (i == null) return;
+    if (project.clips[i].still) return seek(position + Duration(milliseconds: dir * 33)); // one 30 fps frame
     await player.pause();
     final c = project.clips[i];
     final src = project.locate(position)?.source ?? c.start;
@@ -278,14 +344,15 @@ class EditorController extends ChangeNotifier {
   Clip _clipOf(MediaItem m) =>
       Clip(path: m.path, start: Duration.zero, end: m.duration, sourceDuration: m.duration, width: m.width, height: m.height);
 
-  /// Puts [m] on the timeline: videos at the end of the track, sounds and images at the playhead.
+  /// Puts [m] on the timeline at the playhead: videos into the track (splitting a take if the playhead is
+  /// mid-clip), sounds on an audio lane, images over the picture.
   Future<void> addMedia(MediaItem m) async {
     switch (m.kind) {
       case MediaKind.video:
         _edit(() {
-          project.clips.add(_clipOf(m));
-          selected = project.clips.length - 1;
+          selected = project.insertAt(_clipOf(m), position);
           selectedAudio = selectedOverlay = selectedSubtitle = null;
+          position = project.offsetOf(selected!);
         });
       case MediaKind.audio:
         _edit(() {
@@ -298,31 +365,76 @@ class EditorController extends ChangeNotifier {
     }
   }
 
+  /// Appends [m] (a video) after the last clip.
+  void appendVideo(MediaItem m) => _edit(() {
+        project.clips.add(_clipOf(m));
+        selected = project.clips.length - 1;
+        selectedAudio = selectedOverlay = selectedSubtitle = null;
+      });
+
+  /// Inserts image [path] into the video track at the playhead, full screen for 3 s (stretch it with its handles).
+  Future<void> insertStill(String path) async {
+    var w = 0, h = 0;
+    try {
+      final info = await probe(path);
+      (w, h) = (info.width, info.height);
+    } catch (_) {}
+    _edit(() {
+      selected = project.insertAt(Clip.still(path, width: w, height: h), position);
+      selectedAudio = selectedOverlay = selectedSubtitle = null;
+      position = project.offsetOf(selected!);
+    });
+  }
+
   /// Appends every video in the panel that isn't on the timeline yet, in panel order (e.g. a whole ride).
   void addAllVideos() {
     final todo = project.media.where((m) => m.kind == MediaKind.video && !onTimeline(m)).toList();
     if (todo.isNotEmpty) _edit(() => project.clips.addAll(todo.map(_clipOf)));
   }
 
+  /// Starts editing clip [index]'s crop, moving the playhead onto it so it is what the preview shows.
+  void startCrop(int index) {
+    cropping = index;
+    final from = project.offsetOf(index);
+    if (position < from || position >= from + project.clips[index].length) unawaited(seek(from));
+    notifyListeners();
+  }
+
+  void endCrop() {
+    cropping = null;
+    notifyListeners();
+  }
+
+  /// Live crop drag (wrap in [beginTrim]/[endTrim]); see [movedCrop].
+  void dragCrop(int index, double dx, double dy, {bool l = false, bool t = false, bool r = false, bool b = false}) {
+    final c = project.clips[index];
+    c.crop = movedCrop(c.crop, dx, dy, l: l, t: t, r: r, b: b);
+    notifyListeners();
+  }
+
   void select(int? index) {
+    if (index != cropping) cropping = null;
     selected = index;
     selectedAudio = selectedOverlay = selectedSubtitle = null;
     notifyListeners();
   }
 
   void selectAudio(int? index) {
+    cropping = null;
     selectedAudio = index;
     selected = selectedOverlay = selectedSubtitle = null;
     notifyListeners();
   }
 
   void selectOverlay(int? index) {
+    cropping = null;
     selectedOverlay = index;
     selected = selectedAudio = selectedSubtitle = null;
     notifyListeners();
   }
 
   void selectSubtitle(int? index) {
+    cropping = null;
     selectedSubtitle = index;
     selected = selectedAudio = selectedOverlay = null;
     notifyListeners();
@@ -666,6 +778,16 @@ class EditorController extends ChangeNotifier {
     });
   }
 
+  /// Live reorder while dragging the selected clip (wrap in [beginTrim]/[endTrim] for one undo step).
+  void dragReorder(int delta) {
+    final i = selected;
+    if (i == null) return;
+    selected = project.move(i, delta);
+    _loadedIndex = null;
+    position = project.offsetOf(selected!);
+    notifyListeners();
+  }
+
   void moveSelected(int delta) {
     final i = selected;
     if (i == null) return;
@@ -886,6 +1008,7 @@ class EditorController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _stillTimer?.cancel();
     for (final s in _subs) {
       unawaited(s.cancel());
     }

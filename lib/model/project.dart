@@ -57,7 +57,16 @@ class Clip {
     this.saturation = 1,
     this.transition = Transition.none,
     this.transitionLength = const Duration(seconds: 1),
+    this.still = false,
+    this.crop = fullFrame,
   });
+
+  /// A still image shown full screen for [length] (e.g. an info card between takes).
+  /// Its "source" is endless ([stillSource]) so the edge handles can stretch it.
+  factory Clip.still(String path, {int width = 0, int height = 0, Duration length = const Duration(seconds: 3)}) =>
+      Clip(path: path, start: Duration.zero, end: length, sourceDuration: stillSource, width: width, height: height, still: true);
+
+  static const stillSource = Duration(hours: 1);
 
   final String path;
   Duration start;
@@ -81,15 +90,29 @@ class Clip {
   Transition transition;
   Duration transitionLength;
 
-  /// Frame size after rotation.
-  int get outWidth => rotation.isOdd ? height : width;
-  int get outHeight => rotation.isOdd ? width : height;
+  /// Image clip rather than video: no sound, played by the preview itself.
+  final bool still;
+
+  /// Part of the (rotated) frame kept, normalized 0..1; the rest is thrown away.
+  /// Expressed after rotation, so turning the clip resets it.
+  CropRect crop;
+  static const CropRect fullFrame = (x: 0.0, y: 0.0, w: 1.0, h: 1.0);
+  bool get hasCrop => crop != fullFrame;
+
+  /// Frame size after rotation, before cropping.
+  int get turnedWidth => rotation.isOdd ? height : width;
+  int get turnedHeight => rotation.isOdd ? width : height;
+
+  /// Frame size after rotation and crop.
+  int get outWidth => (turnedWidth * crop.w).round();
+  int get outHeight => (turnedHeight * crop.h).round();
 
   bool get hasColor => brightness != 0 || contrast != 1 || saturation != 1;
 
   /// Anything a stream copy can't reproduce.
   bool get needsReencode =>
-      hasAudioEdits || speed != 1 || rotation != 0 || hasColor || transition != Transition.none;
+      still ||
+      hasAudioEdits || speed != 1 || rotation != 0 || hasCrop || hasColor || transition != Transition.none;
 
   /// Source span used, before speed.
   Duration get sourceLength => end - start;
@@ -129,6 +152,8 @@ class Clip {
         saturation: saturation,
         transition: transition,
         transitionLength: transitionLength,
+        still: still,
+        crop: crop,
       );
 
   Map<String, dynamic> toJson() => {
@@ -142,6 +167,8 @@ class Clip {
         'saturation': saturation,
         'transition': transition.name,
         'transitionUs': transitionLength.inMicroseconds,
+        if (still) 'still': true,
+        if (hasCrop) 'crop': [crop.x, crop.y, crop.w, crop.h],
         'startUs': start.inMicroseconds,
         'endUs': end.inMicroseconds,
         'sourceUs': sourceDuration.inMicroseconds,
@@ -167,7 +194,29 @@ class Clip {
         saturation: _d(j['saturation'], 1),
         transition: Transition.values.asNameMap()[j['transition']] ?? Transition.none,
         transitionLength: j['transitionUs'] == null ? const Duration(seconds: 1) : _us(j['transitionUs']),
+        still: j['still'] as bool? ?? false,
+        crop: switch (j['crop']) {
+          [num x, num y, num w, num h] => (x: x.toDouble(), y: y.toDouble(), w: w.toDouble(), h: h.toDouble()),
+          _ => fullFrame,
+        },
       );
+}
+
+typedef CropRect = ({double x, double y, double w, double h});
+
+/// [k] with its left/top/right/bottom edges moved by [dx]/[dy] (normalized), or the whole rect when no edge is
+/// given; kept inside the frame and at least [minSize] on each side.
+CropRect movedCrop(CropRect k, double dx, double dy, {bool l = false, bool t = false, bool r = false, bool b = false, double minSize = 0.1}) {
+  if (!(l || t || r || b)) {
+    final x = (k.x + dx).clamp(0.0, 1 - k.w), y = (k.y + dy).clamp(0.0, 1 - k.h);
+    return (x: x, y: y, w: k.w, h: k.h);
+  }
+  var left = k.x, top = k.y, right = k.x + k.w, bottom = k.y + k.h;
+  if (l) left = (left + dx).clamp(0.0, right - minSize);
+  if (r) right = (right + dx).clamp(left + minSize, 1.0);
+  if (t) top = (top + dy).clamp(0.0, bottom - minSize);
+  if (b) bottom = (bottom + dy).clamp(top + minSize, 1.0);
+  return (x: left, y: top, w: right - left, h: bottom - top);
 }
 
 /// An extra sound (music, effect, voice) placed freely on the timeline at [at].
@@ -393,6 +442,27 @@ class Project {
   void remove(int index) => clips.removeAt(index);
 
   /// Moves clip [index] by [delta] positions (-1 left, +1 right). Returns its new index.
+  /// Inserts [clip] at sequence time [t]: at the nearest cut if [t] is within [minClipLength] of one,
+  /// otherwise splitting the clip under [t] and putting [clip] in between. Returns its index.
+  int insertAt(Clip clip, Duration t) {
+    var index = clips.length;
+    final pos = locate(t);
+    if (pos != null && t < duration) {
+      final c = clips[pos.index];
+      final offset = offsetOf(pos.index);
+      if (t - offset < minClipLength) {
+        index = pos.index;
+      } else if (offset + c.length - t < minClipLength) {
+        index = pos.index + 1;
+      } else {
+        split(t);
+        index = pos.index + 1;
+      }
+    }
+    clips.insert(index, clip);
+    return index;
+  }
+
   int move(int index, int delta) {
     final to = (index + delta).clamp(0, clips.length - 1);
     clips.insert(to, clips.removeAt(index));

@@ -245,7 +245,29 @@ class _MediaPanelState extends State<MediaPanel> {
       builder: (context) => SafeArea(
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           ListTile(title: Text(m.name), subtitle: Text(c.onTimeline(m) ? 'En la línea de tiempo' : 'Solo en el panel')),
-          ListTile(leading: const Icon(Icons.add_rounded), title: const Text('Añadir a la línea de tiempo'), onTap: () => Navigator.pop(context, 'add')),
+          if (m.kind == MediaKind.video) ...[
+            ListTile(
+              leading: const Icon(Icons.vertical_align_center_rounded),
+              title: const Text('Insertar en el cursor'),
+              subtitle: const Text('Si el cursor está a mitad de una toma, la divide'),
+              onTap: () => Navigator.pop(context, 'add'),
+            ),
+            ListTile(leading: const Icon(Icons.last_page_rounded), title: const Text('Añadir al final'), onTap: () => Navigator.pop(context, 'end')),
+          ] else if (m.kind == MediaKind.image) ...[
+            ListTile(
+              leading: const Icon(Icons.picture_in_picture_rounded),
+              title: const Text('Encima del video'),
+              subtitle: const Text('Como sticker: muévela y redimensiónala sobre la toma'),
+              onTap: () => Navigator.pop(context, 'add'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.crop_original_rounded),
+              title: const Text('Insertar como clip'),
+              subtitle: const Text('A pantalla completa entre tomas, en el cursor'),
+              onTap: () => Navigator.pop(context, 'still'),
+            ),
+          ] else
+            ListTile(leading: const Icon(Icons.add_rounded), title: const Text('Añadir en el cursor'), onTap: () => Navigator.pop(context, 'add')),
           ListTile(
             leading: const Icon(Icons.remove_circle_outline_rounded),
             title: const Text('Quitar del panel'),
@@ -256,6 +278,8 @@ class _MediaPanelState extends State<MediaPanel> {
       ),
     );
     if (action == 'add') await c.addMedia(m);
+    if (action == 'end') c.appendVideo(m);
+    if (action == 'still') await c.insertStill(m.path);
     if (action == 'remove') c.removeMedia(m);
   }
 

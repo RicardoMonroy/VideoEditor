@@ -57,6 +57,7 @@ class TimelineState extends State<Timeline> {
   final _scroll = ScrollController();
   double pps = 40; // pixels per second
   double _viewport = 400;
+  double _reorderDx = 0;
 
   /// Zoom so the whole project fits the visible width.
   void fit() {
@@ -64,8 +65,12 @@ class TimelineState extends State<Timeline> {
     if (secs > 0) _setPps(_viewport * 0.9 / secs);
   }
 
+  /// Scroll offset. While the layout changes (window resized across a breakpoint) the keyed timeline is
+  /// briefly attached to two scroll views, where [ScrollController.offset] throws; the newest one wins.
+  double get _offset => _scroll.hasClients ? _scroll.positions.last.pixels : 0;
+
   void _seekAtRuler(double dx) {
-    final t = (_scroll.offset + dx - _viewport / 2) / pps;
+    final t = (_offset + dx - _viewport / 2) / pps;
     widget.c.seek(Duration(microseconds: (t.clamp(0, double.infinity) * 1e6).round()));
   }
 
@@ -131,7 +136,7 @@ class TimelineState extends State<Timeline> {
 
   // Keep the playhead (viewport center) on the controller's position.
   void _follow() {
-    if (_userScrolling || !_scroll.hasClients) return;
+    if (_userScrolling || _scroll.positions.length != 1) return;
     final x = widget.c.position.inMicroseconds / 1e6 * pps;
     if ((x - _scroll.offset).abs() > 0.5) _scroll.jumpTo(x.clamp(0, _scroll.position.maxScrollExtent));
   }
@@ -139,7 +144,7 @@ class TimelineState extends State<Timeline> {
   bool _onScroll(ScrollNotification n) {
     if (n is ScrollStartNotification && n.dragDetails != null) _userScrolling = true;
     if (n is ScrollUpdateNotification && _userScrolling) {
-      widget.c.seek(Duration(microseconds: (_scroll.offset / pps * 1e6).round()));
+      widget.c.seek(Duration(microseconds: (_offset / pps * 1e6).round()));
     }
     if (n is ScrollEndNotification) _userScrolling = false;
     return false;
@@ -304,7 +309,7 @@ class TimelineState extends State<Timeline> {
                             builder: (context, _) => CustomPaint(
                               size: Size(box.maxWidth, rulerH),
                               painter: _RulerPainter(
-                                offset: _scroll.hasClients ? _scroll.offset : 0,
+                                offset: _offset,
                                 half: half,
                                 pps: pps,
                                 color: scheme.onSurfaceVariant,
@@ -506,8 +511,32 @@ class TimelineState extends State<Timeline> {
     final clip = c.project.clips[i];
     final width = clip.length.inMicroseconds / 1e6 * pps;
     final sel = c.selected == i;
+    double w(int k) => c.project.clips[k].length.inMicroseconds / 1e6 * pps;
     return GestureDetector(
       onTap: () => c.select(sel ? null : i),
+      // A selected clip can be dragged along the track: it swaps with a neighbour once dragged past
+      // half of it (one undo step for the whole drag). Unselected clips leave the drag to scrolling.
+      onHorizontalDragStart: sel
+          ? (_) {
+              _reorderDx = 0;
+              _beginDrag();
+            }
+          : null,
+      onHorizontalDragUpdate: sel
+          ? (d) {
+              final cur = c.selected;
+              if (cur == null) return;
+              _reorderDx += d.delta.dx;
+              if (_reorderDx > 0 && cur + 1 < c.project.clips.length && _reorderDx > w(cur + 1) / 2) {
+                _reorderDx -= w(cur + 1);
+                c.dragReorder(1);
+              } else if (_reorderDx < 0 && cur > 0 && -_reorderDx > w(cur - 1) / 2) {
+                _reorderDx += w(cur - 1);
+                c.dragReorder(-1);
+              }
+            }
+          : null,
+      onHorizontalDragEnd: sel ? (_) => _endDrag() : null,
       child: Container(
         width: width,
         height: height,
@@ -533,6 +562,7 @@ class TimelineState extends State<Timeline> {
                       style: const TextStyle(fontSize: 11, color: Colors.white, shadows: [Shadow(blurRadius: 3)]),
                     ),
                   if (clip.rotation != 0) _badge(Icons.rotate_right_rounded),
+                  if (clip.hasCrop) _badge(Icons.crop_rounded),
                   if (clip.hasColor) _badge(Icons.palette_rounded),
                 ],
               ),
@@ -583,6 +613,13 @@ class _Strip extends StatelessWidget {
   Widget build(BuildContext context) {
     if (width < 1) return const SizedBox();
     final count = (width / TimelineState.thumbW).ceil().clamp(1, TimelineState.maxThumbs);
+    if (clip.still) {
+      // Image clip: the picture repeated along its length.
+      return Row(children: [
+        for (var k = 0; k < count; k++)
+          Expanded(child: Image.file(File(clip.path), fit: BoxFit.cover, cacheWidth: 160, gaplessPlayback: true)),
+      ]);
+    }
     final tileDur = clip.sourceLength * (1 / count); // tiles sample source time
     return Row(
       children: [

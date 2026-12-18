@@ -87,7 +87,10 @@ List<String> preciseArgs(
     final inStart = c.start - src(availHead);
     final srcLen = _sec(c.sourceLength + src(availHead + availTail));
     // Input seeking with re-encode is frame-accurate and avoids decoding the skipped part.
-    final v = addInput(['-ss', _sec(inStart), '-t', srcLen, '-i', c.path]);
+    final v = c.still
+        // An image clip: loop the picture for the segment's length (its held handles are the same picture).
+        ? addInput(['-loop', '1', '-framerate', fps, '-t', srcLen, '-i', c.path])
+        : addInput(['-ss', _sec(inStart), '-t', srcLen, '-i', c.path]);
     if (video) {
       final vf = StringBuffer('[$v:v]');
       vf.write(switch (c.rotation % 4) {
@@ -96,6 +99,11 @@ List<String> preciseArgs(
         3 => 'transpose=2,',
         _ => '',
       });
+      if (c.hasCrop) {
+        final k = c.crop;
+        String n(double v) => v.toStringAsFixed(5);
+        vf.write('crop=iw*${n(k.w)}:ih*${n(k.h)}:iw*${n(k.x)}:ih*${n(k.y)},');
+      }
       if (c.speed != 1) vf.write('setpts=(PTS-STARTPTS)/${c.speed},');
       vf.write('scale=$w:$h:force_original_aspect_ratio=decrease,pad=$w:$h:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=$fps');
       if (holdHead > Duration.zero) vf.write(',tpad=start_mode=clone:start_duration=${_sec(holdHead)}');
@@ -107,7 +115,8 @@ List<String> preciseArgs(
       }
       if (inHalf != null) vf.write(',fade=t=in:st=0:d=${_sec(inHalf)}:color=${prev!.transition.name}');
       if (outHalf != null) vf.write(',fade=t=out:st=${_sec(seg - outHalf)}:d=${_sec(outHalf)}:color=${c.transition.name}');
-      vf.write(',format=yuv420p[v$i]');
+      // One timebase for every segment: xfade refuses inputs whose timebases differ (concat outputs AVTB).
+      vf.write(',settb=AVTB,format=yuv420p[v$i]');
       filters.add(vf.toString());
     }
     if (!audio) continue;
@@ -313,10 +322,12 @@ class AnalysisRange {
   ({int w, int h}) size(({int w, int h}) out) => (w: width, h: ((width * out.h / out.w) / 2).round() * 2);
 }
 
-/// Output frame size: the first clip after its user rotation, rounded up to even.
+/// Output frame size: the first clip after its user rotation and crop, rounded up to even.
 ({int w, int h}) outputSize(Project p, MediaInfo first) {
-  final turned = p.clips.first.rotation.isOdd;
-  final w0 = turned ? first.height : first.width, h0 = turned ? first.width : first.height;
+  final c = p.clips.first;
+  final turned = c.rotation.isOdd;
+  final w0 = ((turned ? first.height : first.width) * c.crop.w).round();
+  final h0 = ((turned ? first.width : first.height) * c.crop.h).round();
   return (w: w0.isEven ? w0 : w0 + 1, h: h0.isEven ? h0 : h0 + 1);
 }
 

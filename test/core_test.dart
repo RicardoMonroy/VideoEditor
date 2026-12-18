@@ -171,6 +171,19 @@ void main() {
     ]);
   });
 
+  test('insert at playhead: at a cut, or splitting the take under it', () {
+    final p = Project(clips: [clip('/a', 0, 4), clip('/b', 0, 2)]);
+    expect(p.insertAt(Clip.still('/x.png'), s(4)), 1); // exactly at the cut
+    expect(p.clips.map((c) => c.path), ['/a', '/x.png', '/b']);
+    expect(p.insertAt(Clip.still('/y.png'), s(1.5)), 1); // mid-take: /a splits at 1.5 s
+    expect(p.clips.map((c) => '${c.path}:${c.length.inMilliseconds}'),
+        ['/a:1500', '/y.png:3000', '/a:2500', '/x.png:3000', '/b:2000']);
+    expect(p.insertAt(Clip.still('/z.png'), s(99)), 5); // past the end: appended
+    final back = Project.decode(p.encode()).clips[1];
+    expect([back.still, back.sourceDuration], [true, Clip.stillSource]);
+    expect(p.needsReencode, isTrue);
+  });
+
   test('overlay entry animations ease out over the fade', () {
     final o = OverlayItem(kind: OverlayKind.text, from: s(1), to: s(3), w: 0.2, h: 0.1, keys: [Keyframe(s(1), 0, 0)],
         fade: s(0.5), anim: OverlayAnim.slideUp);
@@ -307,6 +320,22 @@ void main() {
     expect([mp3.hasVideo, mp3.hasAudio], [false, true]);
   });
 
+  test('crop: edges move within the frame, survives JSON, sets output aspect', () {
+    const full = Clip.fullFrame;
+    expect(movedCrop(full, 0.2, 0.3, l: true, b: true), (x: 0.2, y: 0.0, w: 0.8, h: 1.0)); // bottom is at the edge
+    expect(movedCrop((x: 0.0, y: 0.0, w: 1.0, h: 0.5), 0, 0.9), (x: 0.0, y: 0.5, w: 1.0, h: 0.5)); // move clamps
+    expect(movedCrop((x: 0.0, y: 0.0, w: 0.5, h: 0.5), -0.6, 0, r: true).w, closeTo(0.1, 1e-9)); // min size
+    final c = clip('/a', 0, 4)
+      ..width = 1080
+      ..height = 1920
+      ..crop = (x: 0, y: 0, w: 1, h: 0.5);
+    final p = Project(clips: [c]);
+    expect(p.aspect, closeTo(1080 / 960, 1e-9));
+    expect(p.needsReencode, isTrue);
+    expect(Project.decode(p.encode()).clips.first.crop, c.crop);
+    expect(Project.decode(Project(clips: [clip('/a', 0, 4)]).encode()).clips.first.hasCrop, isFalse);
+  });
+
   group('export (system ffmpeg)', () {
     late Directory dir;
     late String a, b;
@@ -421,6 +450,14 @@ void main() {
       expect(maxOf(await frame(2.8)), greaterThan(150)); // second clip back in colour
     });
 
+    test('crop keeps only the chosen area', () async {
+      final p = Project(clips: [clip(a, 0, 1, 4)..crop = (x: 0, y: 0.5, w: 0.5, h: 0.5)]);
+      final out = '${dir.path}/crop.mp4';
+      await exportProject(p, out, ExportMode.precise);
+      final info = await probe(out);
+      expect([info.width, info.height], [160, 120]);
+    });
+
     test('presets: 480p downscales shorter side, mp3 is audio only, budget sets bitrate', () async {
       final p = Project(clips: [clip(a, 0, 2, 4)]);
       final small = '${dir.path}/small.mp4', mp3 = '${dir.path}/a.mp3';
@@ -511,6 +548,27 @@ void main() {
       expect(await red(160, 120), isTrue);
       expect(await red(160, 85), isTrue, reason: 'taller after turning');
       expect(await red(124, 120), isFalse, reason: 'narrower after turning');
+    });
+
+    test('image clips export full screen between takes', () async {
+      final green = '${dir.path}/green.png';
+      await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=green:s=200x100', '-frames:v', '1', green]);
+      final p = Project(clips: [
+        clip(a, 0, 1, 4),
+        Clip.still(green, width: 200, height: 100, length: s(2))
+          ..transition = Transition.dissolve
+          ..transitionLength = s(0.5),
+        clip(a, 1, 2, 4),
+      ]);
+      final out = '${dir.path}/still.mp4';
+      await exportProject(p, out, ExportMode.precise);
+      final info = await probe(out);
+      expect(info.duration.inMilliseconds, closeTo(4000, 100));
+      expect([info.width, info.height, info.hasAudio], [320, 240, true]);
+      final v = (await Process.run('ffmpeg', ['-v', 'error', '-ss', '2', '-i', out, '-frames:v', '1',
+              '-vf', 'format=rgb24,crop=1:1:160:120', '-f', 'rawvideo', '-'], stdoutEncoding: null))
+          .stdout as List<int>;
+      expect(v[1] > 100 && v[0] < 60 && v[2] < 60, isTrue, reason: 'green picture in the middle: $v');
     });
 
     test('cross transitions blend at the cut and keep the total length', () async {

@@ -20,6 +20,9 @@ apply_standard_settings(${BINARY_NAME})
 add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 
 # Add dependency libraries. Add any application-specific dependencies here.
+# libgcc_s must be the first library searched for _Unwind_* symbols. libflutter_linux_gtk.so exports its own
+# unwinder; when it wins, a Lua error inside the system libmpv (luajit raises errors by unwinding) crashes the app.
+target_link_options(${BINARY_NAME} PRIVATE "LINKER:--push-state,--no-as-needed" "-lgcc_s" "LINKER:--pop-state")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 

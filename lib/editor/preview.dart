@@ -42,6 +42,11 @@ class _PreviewState extends State<Preview> {
   @override
   Widget build(BuildContext context) {
     final c = widget.c;
+    final ci = c.cropping;
+    final cropClip = ci != null && ci < c.project.clips.length ? c.project.clips[ci] : null;
+    if (cropClip != null && identical(cropClip, c.currentClip) && cropClip.width > 0 && cropClip.height > 0) {
+      return _cropEditor(ci!, cropClip);
+    }
     return ColoredBox(
       color: Colors.black,
       child: Center(
@@ -52,10 +57,14 @@ class _PreviewState extends State<Preview> {
               final size = box.biggest;
               final clip = c.currentClip;
               final dip = c.project.dipAt(c.position);
-              Widget video = Video(controller: widget.video, controls: NoVideoControls);
+              Widget video = clip != null && clip.still
+                // Image clips aren't in the player: draw them here, letterboxed like export.
+                ? ColoredBox(color: Colors.black, child: Image.file(File(clip.path), fit: BoxFit.contain, gaplessPlayback: true))
+                : Video(controller: widget.video, controls: NoVideoControls);
               if (clip != null && clip.hasColor) video = ColorFiltered(colorFilter: eqMatrix(clip), child: video);
               // Swapped constraints + contain-fit, then turned: same result as export's transpose + letterbox.
               if (clip != null && clip.rotation % 4 != 0) video = RotatedBox(quarterTurns: clip.rotation % 4, child: video);
+              if (clip != null && clip.hasCrop && clip.width > 0 && clip.height > 0) video = _cropped(clip, size, video);
               return Stack(
                 children: [
                   Positioned.fill(child: video),
@@ -77,6 +86,114 @@ class _PreviewState extends State<Preview> {
             },
           ),
         ),
+      ),
+    );
+  }
+
+  /// Only the crop of [clip], contain-fitted in [frame] like export (crop, then scale and letterbox).
+  Widget _cropped(Clip clip, Size frame, Widget video) {
+    final k = clip.crop;
+    final fit = applyBoxFit(BoxFit.contain, Size(clip.outWidth.toDouble(), clip.outHeight.toDouble()), frame).destination;
+    final fw = fit.width / k.w, fh = fit.height / k.h; // the whole (uncropped) frame at that scale
+    return Center(
+      child: SizedBox.fromSize(
+        size: fit,
+        // Stack clips its overflow, so only the kept part shows.
+        child: Stack(children: [Positioned(left: -k.x * fw, top: -k.y * fh, width: fw, height: fh, child: video)]),
+      ),
+    );
+  }
+
+  /// Clip [index] uncropped, with the kept area framed: drag inside to move it, drag an edge or corner to resize.
+  Widget _cropEditor(int index, Clip clip) {
+    final c = widget.c;
+    final scheme = Theme.of(context).colorScheme;
+    Widget video = clip.still
+        ? Image.file(File(clip.path), fit: BoxFit.contain, gaplessPlayback: true)
+        : Video(controller: widget.video, controls: NoVideoControls);
+    if (clip.hasColor) video = ColorFiltered(colorFilter: eqMatrix(clip), child: video);
+    if (clip.rotation % 4 != 0) video = RotatedBox(quarterTurns: clip.rotation % 4, child: video);
+    return ColoredBox(
+      color: Colors.black,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: Padding(
+              padding: const EdgeInsets.all(16), // room for the handles at the frame's edge
+              child: Center(
+                child: AspectRatio(
+                  aspectRatio: clip.turnedWidth / clip.turnedHeight,
+                  child: LayoutBuilder(
+                    builder: (context, box) {
+                      final s = box.biggest;
+                      final k = clip.crop;
+                      final r = Rect.fromLTWH(k.x * s.width, k.y * s.height, k.w * s.width, k.h * s.height);
+                      Widget drag({bool l = false, bool t = false, bool r = false, bool b = false, required Widget child}) =>
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onPanStart: (_) => c.beginTrim(),
+                            onPanUpdate: (d) => c.dragCrop(index, d.delta.dx / s.width, d.delta.dy / s.height, l: l, t: t, r: r, b: b),
+                            onPanEnd: (_) => c.endTrim(),
+                            child: child,
+                          );
+                      const hs = 28.0; // handle touch size
+                      Widget handle(double x, double y, {bool l = false, bool t = false, bool r = false, bool b = false}) => Positioned(
+                        left: x - hs / 2,
+                        top: y - hs / 2,
+                        width: hs,
+                        height: hs,
+                        child: drag(
+                          l: l,
+                          t: t,
+                          r: r,
+                          b: b,
+                          child: Center(
+                            child: Container(
+                              width: 16,
+                              height: 16,
+                              decoration: BoxDecoration(
+                                color: scheme.primary,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: Colors.white, width: 2),
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                      return Stack(
+                        clipBehavior: ui.Clip.none,
+                        children: [
+                          Positioned.fill(child: video),
+                          // Dim what will be thrown away.
+                          Positioned.fill(child: IgnorePointer(child: CustomPaint(painter: _CropShade(r)))),
+                          Positioned.fromRect(
+                            rect: r,
+                            child: drag(
+                              child: DecoratedBox(decoration: BoxDecoration(border: Border.all(color: scheme.primary, width: 2))),
+                            ),
+                          ),
+                          handle(r.left, r.top, l: true, t: true),
+                          handle(r.right, r.top, r: true, t: true),
+                          handle(r.left, r.bottom, l: true, b: true),
+                          handle(r.right, r.bottom, r: true, b: true),
+                          handle(r.center.dx, r.top, t: true),
+                          handle(r.center.dx, r.bottom, b: true),
+                          handle(r.left, r.center.dy, l: true),
+                          handle(r.right, r.center.dy, r: true),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 8,
+            right: 8,
+            child: FilledButton.icon(onPressed: c.endCrop, icon: const Icon(Icons.check_rounded), label: const Text('Listo')),
+          ),
+        ],
       ),
     );
   }
@@ -229,6 +346,24 @@ class _PreviewState extends State<Preview> {
         );
     }
   }
+}
+
+/// Darkens everything outside [keep].
+class _CropShade extends CustomPainter {
+  _CropShade(this.keep);
+  final Rect keep;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(Offset.zero & size)
+      ..addRect(keep);
+    canvas.drawPath(path, Paint()..color = const Color(0xAA000000));
+  }
+
+  @override
+  bool shouldRepaint(_CropShade old) => old.keep != keep;
 }
 
 class _StickerPainter extends CustomPainter {

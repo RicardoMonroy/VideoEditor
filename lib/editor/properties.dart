@@ -20,7 +20,10 @@ import 'stickers.dart';
   }
   if (c.selectedSubtitle != null) return (Icons.subtitles_rounded, 'Subtítulo');
   if (c.selectedAudio != null) return (Icons.graphic_eq_rounded, 'Audio');
-  if (c.selected != null) return (Icons.movie_rounded, 'Clip de video');
+  final vi = c.selected;
+  if (vi != null) {
+    return c.project.clips[vi].still ? (Icons.crop_original_rounded, 'Clip de imagen') : (Icons.movie_rounded, 'Clip de video');
+  }
   return null;
 }
 
@@ -49,6 +52,13 @@ class Properties extends StatefulWidget {
 
 class _PropertiesState extends State<Properties> {
   EditorController get c => widget.c;
+
+  /// Largest centred square of [clip]'s turned frame.
+  static CropRect _square(Clip clip) {
+    final w = clip.turnedWidth.toDouble(), h = clip.turnedHeight.toDouble();
+    if (w <= 0 || h <= 0) return Clip.fullFrame;
+    return w > h ? (x: (1 - h / w) / 2, y: 0, w: h / w, h: 1) : (x: 0, y: (1 - w / h) / 2, w: 1, h: w / h);
+  }
 
   static const _textColors = [
     0xFFFFFFFF,
@@ -91,30 +101,78 @@ class _PropertiesState extends State<Properties> {
   List<Widget> _clip(int vi) {
     final clip = c.project.clips[vi];
     return [
-      _section('Audio', [
-        _row(
-          'Sonido',
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Switch(value: !clip.muted, onChanged: (v) => c.change((p) => p.clips[vi].muted = !v)),
+      // An image clip has no sound or speed; its length is set with the timeline handles.
+      if (!clip.still)
+        _section('Audio', [
+          _row(
+            'Sonido',
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Switch(value: !clip.muted, onChanged: (v) => c.change((p) => p.clips[vi].muted = !v)),
+            ),
           ),
-        ),
-        _row('Volumen', _percent(clip.volume, maxVolume, (v) => c.project.clips[vi].volume = v, enabled: !clip.muted)),
-        _row('Desfase', _nudge(clip.audioOffset, (d) => c.change((p) => p.clips[vi].audioOffset += d), signed: true)),
-      ]),
+          _row('Volumen', _percent(clip.volume, maxVolume, (v) => c.project.clips[vi].volume = v, enabled: !clip.muted)),
+          _row('Desfase', _nudge(clip.audioOffset, (d) => c.change((p) => p.clips[vi].audioOffset += d), signed: true)),
+        ]),
       _section('Velocidad y orientación', [
-        _row('Velocidad', _choices<double>(speeds, clip.speed, (v) => '${v}x', (v) => c.change((p) => p.clips[vi].speed = v))),
+        if (!clip.still)
+          _row('Velocidad', _choices<double>(speeds, clip.speed, (v) => '${v}x', (v) => c.change((p) => p.clips[vi].speed = v))),
         _row(
           'Rotación',
           Align(
             alignment: Alignment.centerLeft,
             child: OutlinedButton.icon(
-              onPressed: () => c.change((p) => p.clips[vi].rotation = (p.clips[vi].rotation + 1) % 4),
+              // The crop is in the turned frame, so it no longer fits after a turn.
+              onPressed: () => c.change(
+                (p) => p.clips[vi]
+                  ..rotation = (p.clips[vi].rotation + 1) % 4
+                  ..crop = Clip.fullFrame,
+              ),
               icon: const Icon(Icons.rotate_right_rounded),
               label: Text('${clip.rotation * 90}°'),
             ),
           ),
         ),
+      ]),
+      _section('Recorte', [
+        _row(
+          'Área',
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              if (c.cropping == vi)
+                FilledButton.icon(onPressed: c.endCrop, icon: const Icon(Icons.check_rounded), label: const Text('Listo'))
+              else
+                OutlinedButton.icon(
+                  onPressed: clip.width > 0 ? () => c.startCrop(vi) : null,
+                  icon: const Icon(Icons.crop_rounded),
+                  label: Text(clip.hasCrop ? 'Ajustar' : 'Recortar'),
+                ),
+              if (clip.hasCrop)
+                TextButton(onPressed: () => c.change((p) => p.clips[vi].crop = Clip.fullFrame), child: const Text('Quitar')),
+            ],
+          ),
+        ),
+        _row(
+          'Rápido',
+          Wrap(
+            spacing: 4,
+            children: [
+              for (final (label, k) in <(String, CropRect)>[
+                ('Mitad de arriba', (x: 0, y: 0, w: 1, h: 0.5)),
+                ('Mitad de abajo', (x: 0, y: 0.5, w: 1, h: 0.5)),
+                ('Cuadrado', _square(clip)),
+              ])
+                ActionChip(label: Text(label), onPressed: clip.width > 0 ? () => c.change((p) => p.clips[vi].crop = k) : null),
+            ],
+          ),
+        ),
+        if (clip.hasCrop && vi != 0)
+          Text(
+            'El formato del video lo marca el primer clip; este se ajusta con barras si su forma es distinta.',
+            style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
+          ),
       ]),
       _section('Color', [
         _row('Brillo', _slider(clip.brightness, -0.5, 0.5, (v) => clip.brightness = v, (v) => v.toStringAsFixed(2))),
@@ -317,9 +375,11 @@ class _PropertiesState extends State<Properties> {
                   onPressed: () async {
                     final key = await _pickSticker();
                     if (key == null) return;
-                    restyle(() => o
-                      ..iconSticker = key
-                      ..iconPath = null);
+                    restyle(
+                      () => o
+                        ..iconSticker = key
+                        ..iconPath = null,
+                    );
                   },
                   icon: Icon(stickerIcon(o.iconSticker) ?? Icons.emoji_emotions_rounded, size: 18),
                   label: const Text('Sticker'),
@@ -328,9 +388,11 @@ class _PropertiesState extends State<Properties> {
                   onPressed: () async {
                     final path = (await FilePicker.pickFile(type: FileType.image))?.path;
                     if (path == null) return;
-                    restyle(() => o
-                      ..iconPath = path
-                      ..iconSticker = null);
+                    restyle(
+                      () => o
+                        ..iconPath = path
+                        ..iconSticker = null,
+                    );
                   },
                   icon: const Icon(Icons.image_rounded, size: 18),
                   label: const Text('Imagen'),
@@ -349,15 +411,25 @@ class _PropertiesState extends State<Properties> {
             ),
           ),
           if (o.hasIcon) ...[
-            _row('Tamaño', _slider(o.iconScale, 0.5, 3, (v) {
-              o.iconScale = v;
-              c.refitText(i);
-            }, (v) => '${(v * 100).round()} %')),
+            _row(
+              'Tamaño',
+              _slider(o.iconScale, 0.5, 3, (v) {
+                o.iconScale = v;
+                c.refitText(i);
+              }, (v) => '${(v * 100).round()} %'),
+            ),
             _row(
               'Posición',
-              _choices<IconPos>(IconPos.values, o.iconPos,
-                  (v) => switch (v) { IconPos.left => 'Izquierda', IconPos.right => 'Derecha', IconPos.top => 'Arriba' },
-                  (v) => restyle(() => o.iconPos = v)),
+              _choices<IconPos>(
+                IconPos.values,
+                o.iconPos,
+                (v) => switch (v) {
+                  IconPos.left => 'Izquierda',
+                  IconPos.right => 'Derecha',
+                  IconPos.top => 'Arriba',
+                },
+                (v) => restyle(() => o.iconPos = v),
+              ),
             ),
           ],
         ]),
